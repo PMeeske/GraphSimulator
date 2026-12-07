@@ -1,0 +1,14 @@
+<Solution>
+  <Folder Name="/samples/">
+    <Project Path="samples/GraphSimulator.Agent/GraphSimulator.Agent.csproj" />
+    <Project Path="samples/GraphSimulator.TeamsBot/GraphSimulator.TeamsBot.csproj" />
+  </Folder>
+  <Folder Name="/src/">
+    <Project Path="src/GraphSimulator.Cli/GraphSimulator.Cli.csproj" />
+    <Project Path="src/GraphSimulator.Core/GraphSimulator.Core.csproj" />
+    <Project Path="src/GraphSimulator.DevProxyPlugin/GraphSimulator.DevProxyPlugin.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/GraphSimulator.Tests/GraphSimulator.Tests.csproj" />
+  </Folder>
+</Solution>

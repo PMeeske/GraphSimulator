@@ -1,0 +1,133 @@
+# Microsoft Graph: personal contacts, contact folders and people (relevance).
+permissions:
+  contacts:
+    deny: { code: ErrorAccessDenied, message: Access is denied. Check credentials and try again. }
+    read:
+      self: [Contacts.Read, Contacts.ReadWrite]
+      other: [Contacts.Read.Shared, Contacts.ReadWrite.Shared]
+      app: [Contacts.Read, Contacts.ReadWrite]
+    write:
+      self: [Contacts.ReadWrite]
+      other: [Contacts.ReadWrite.Shared]
+      app: [Contacts.ReadWrite]
+  people:
+    deny: { code: ErrorAccessDenied, message: Access is denied. Check credentials and try again. }
+    read:
+      self: [People.Read, People.Read.All]
+      other: [People.Read.All]
+      app: [People.Read.All]
+
+types:
+  contact:
+    odataType: '#microsoft.graph.contact'
+    idFormat: message
+    open: true
+    properties:
+      id: string readOnly
+      displayName: string
+      givenName: string
+      surname: string
+      emailAddresses: array
+      businessPhones: array
+      homePhones: array
+      mobilePhone: string
+      companyName: string
+      jobTitle: string
+      categories: array
+      parentFolderId: string readOnly
+      createdDateTime: datetime readOnly
+      lastModifiedDateTime: datetime readOnly
+    defaults:
+      emailAddresses: []
+      businessPhones: []
+      homePhones: []
+      categories: []
+      displayName: "${trim(concat(coalesce(input.givenName, ''), ' ', coalesce(input.surname, '')))}"
+      # Contacts created at /contacts live in the default Contacts folder.
+      parentFolderId: "${concat(owner.id, '-contacts')}"
+      createdDateTime: ${now()}
+      lastModifiedDateTime: ${now()}
+    hooks:
+      beforeUpdate: "set(lastModifiedDateTime=now())"
+      # displayName follows name edits unless the client sets it explicitly.
+      afterUpdate: "update(entity=item, set=object('displayName', trim(concat(coalesce(item.givenName, ''), ' ', coalesce(item.surname, '')))), hooks=false, when=changes.displayName eq null and (changes.givenName ne null or changes.surname ne null))"
+
+  contactFolder:
+    odataType: '#microsoft.graph.contactFolder'
+    open: true
+    properties:
+      id: string readOnly
+      displayName: { type: string, required: true }
+      parentFolderId: string readOnly
+    defaults:
+      _ownerId: ${owner.id}
+      parentFolderId: "${concat(owner.id, '-contacts')}"
+    hooks:
+      beforeCreate:
+        - validate: "count(filter(query(concat('/users/', owner.id, '/contactFolders')), 'tolower(x.displayName) eq tolower(input.displayName) and x.parentFolderId eq item.parentFolderId')) eq 0"
+          status: 409
+          code: ErrorFolderExists
+          message: "A folder with the specified name already exists."
+      # A deleted folder takes its contacts and child folders with it.
+      afterDelete:
+        - foreach: "filter(query(concat('/users/', item._ownerId, '/contacts')), 'x.parentFolderId eq item.id')"
+          as: gone
+          do: "delete(entity=gone)"
+        - foreach: "filter(query(concat('/users/', item._ownerId, '/contactFolders')), 'x.parentFolderId eq item.id')"
+          as: child
+          do: "delete(entity=child)"
+
+  person:
+    odataType: '#microsoft.graph.person'
+    open: true
+
+services:
+  graph:
+    resources:
+      users:
+        children:
+          # Contacts of the default Contacts folder (contacts of other folders are under contactFolders/{id}/contacts,
+          # and addressable by id here too).
+          contacts:
+            collection: contact
+            permissions: contacts
+            orderBy: displayName
+            listWhere: "item.parentFolderId eq concat(parent.id, '-contacts')"
+            delta: true
+          # Folders under the default Contacts folder; childFolders nest further.
+          contactFolders:
+            collection: contactFolder
+            permissions: contacts
+            orderBy: displayName
+            listWhere: "item.parentFolderId eq concat(parent.id, '-contacts')"
+            delta: true
+            children:
+              contacts:
+                view:
+                  type: contact
+                  source: ../../contacts
+                  where: item.parentFolderId eq parent.id
+                  defaults:
+                    parentFolderId: ${parent.id}
+                orderBy: displayName
+                delta: true
+              childFolders:
+                view:
+                  type: contactFolder
+                  source: ..
+                  where: item.parentFolderId eq parent.id
+                  defaults:
+                    parentFolderId: ${parent.id}
+          # Relevance: colleagues first by how often they appear in the user's mail, then personal contacts.
+          people:
+            permissions: people
+            function:
+              steps:
+                - "let(mailbox=query(concat('/users/', owner.id, '/messages')))"
+                - "let(addresses=flatten(select(mailbox, 'from.emailAddress.address'), select(flatten(select(mailbox, 'toRecipients')), 'emailAddress.address')))"
+                - "let(colleagues=mapitems(filter(query('/users'), 'x.id ne owner.id'), 'merge(object(''id'', x.id, ''displayName'', x.displayName, ''givenName'', x.givenName, ''surname'', x.surname, ''jobTitle'', x.jobTitle, ''department'', x.department, ''officeLocation'', x.officeLocation, ''userPrincipalName'', x.userPrincipalName, ''personType'', object(''class'', ''Person'', ''subclass'', ''OrganizationUser''), ''scoredEmailAddresses'', array(object(''address'', x.mail, ''relevanceScore'', 10 add count(filter(addresses, ''tolower(a) eq tolower(x.mail)'', ''a''))))), object(''_rank'', count(filter(addresses, ''tolower(a) eq tolower(x.mail)'', ''a''))))'))"
+                - "let(personal=mapitems(query(concat('/users/', owner.id, '/contacts')), 'object(''id'', x.id, ''displayName'', x.displayName, ''givenName'', x.givenName, ''surname'', x.surname, ''companyName'', x.companyName, ''jobTitle'', x.jobTitle, ''personType'', object(''class'', ''Person'', ''subclass'', ''PersonalContact''), ''scoredEmailAddresses'', mapitems(x.emailAddresses, ''object(''''address'''', e.address, ''''relevanceScore'''', 1)'', ''e''), ''_rank'', 0)'))"
+                - "let(everyone=flatten(sortby(colleagues, '_rank', 'desc'), personal))"
+                # $search matches names and email addresses (quotes around the term are optional).
+                - "let(term=tolower(replace(coalesce(params.search, ''), '\"', '')))"
+                - "return(iif(params.search eq null, everyone, filter(everyone, 'contains(tolower(x.displayName), term) or count(filter(x.scoredEmailAddresses, ''contains(tolower(s.address), term)'', ''s'')) gt 0')))"

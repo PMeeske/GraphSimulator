@@ -1,0 +1,290 @@
+# Microsoft Graph: SharePoint sites, lists, list items (fields), columns, site document libraries, pages.
+permissions:
+  sites:
+    deny: { code: accessDenied, message: Access denied }
+    read:
+      self: [Sites.Read.All, Sites.ReadWrite.All, Sites.Manage.All, Sites.FullControl.All]
+      other: [Sites.Read.All, Sites.ReadWrite.All, Sites.Manage.All, Sites.FullControl.All]
+      app: [Sites.Read.All, Sites.ReadWrite.All, Sites.Manage.All, Sites.FullControl.All, Sites.Selected]
+    write:
+      self: [Sites.ReadWrite.All, Sites.Manage.All, Sites.FullControl.All]
+      other: [Sites.ReadWrite.All, Sites.Manage.All, Sites.FullControl.All]
+      app: [Sites.ReadWrite.All, Sites.Manage.All, Sites.FullControl.All]
+    manage:
+      other: [Sites.Manage.All, Sites.FullControl.All]
+      app: [Sites.Manage.All, Sites.FullControl.All]
+
+types:
+  site:
+    odataType: '#microsoft.graph.site'
+    open: true
+    properties:
+      id: string readOnly
+      name: string
+      displayName: { type: string, required: true }
+      description: string
+      webUrl: string readOnly
+      siteCollection: object readOnly
+      root: object readOnly
+      createdDateTime: datetime readOnly
+      lastModifiedDateTime: datetime readOnly
+    defaults:
+      createdDateTime: ${now()}
+      lastModifiedDateTime: ${now()}
+    hooks:
+      afterCreate:
+        - "let(driveUrl=concat(item.webUrl, '/Shared%20Documents'))"
+        - "create(in='/sites/${item.id}/drive', value=object('id', concat('b!', hash(item.id)), 'name', 'Documents', 'driveType', 'documentLibrary', 'webUrl', driveUrl))"
+        - "create(in='/sites/${item.id}/drive/items', value=object('id', concat(hash(item.id), '-root'), '_wellKnown', 'root', 'name', 'root', 'folder', object('childCount', 0), 'root', object(), 'webUrl', driveUrl, 'parentReference', object('driveId', concat('b!', hash(item.id)), 'driveType', 'documentLibrary'), '_itemsPath', concat('/sites/', item.id, '/drive/items'), '_driveWebUrl', driveUrl))"
+        # Every site has its default document library ("Documents", template documentLibrary) among its lists.
+        - "create(in='/sites/${item.id}/lists', value=object('name', 'Shared Documents', 'displayName', 'Documents', 'description', 'Default document library', 'list', object('template', 'documentLibrary', 'hidden', false, 'contentTypesEnabled', false), 'webUrl', driveUrl, 'columns', array(object('name', 'Title', 'text', object()), object('name', 'FileLeafRef', 'displayName', 'Name', 'text', object(), 'readOnly', true))))"
+
+  list:
+    odataType: '#microsoft.graph.list'
+    open: true
+    properties:
+      id: string readOnly
+      name: string
+      displayName: { type: string, required: true }
+      description: string
+      list: object
+      columns: array
+      webUrl: string readOnly
+      createdDateTime: datetime readOnly
+      lastModifiedDateTime: datetime readOnly
+    defaults:
+      name: ${coalesce(input.name, replace(input.displayName, ' ', ''))}
+      list: { template: genericList, hidden: false, contentTypesEnabled: false }
+      _siteId: ${parent.id}
+      createdDateTime: ${now()}
+      lastModifiedDateTime: ${now()}
+      webUrl: "${concat(parent.webUrl, '/Lists/', replace(input.displayName, ' ', '%20'))}"
+    hooks:
+      # Columns supplied on create become the list's column definitions.
+      afterCreate:
+        - foreach: "coalesce(input.columns, array())"
+          as: column
+          do: "create(in='/sites/${parent.id}/lists/${item.id}/columns', value=column)"
+        - "create(in='/sites/${parent.id}/lists/${item.id}/columns', value=object('name', 'Title', 'displayName', 'Title', 'text', object()), when=count(filter(coalesce(input.columns, array()), 'x.name eq ''Title''')) eq 0)"
+
+  columnDefinition:
+    odataType: '#microsoft.graph.columnDefinition'
+    open: true
+    properties:
+      id: string readOnly
+      name: { type: string, required: true }
+      displayName: string
+      required: boolean
+      indexed: boolean
+    defaults:
+      displayName: ${input.name}
+      required: false
+      indexed: false
+
+  listItem:
+    odataType: '#microsoft.graph.listItem'
+    idFormat: integer
+    open: true
+    properties:
+      id: string readOnly
+      fields: object
+      contentType: object
+      webUrl: string readOnly
+      createdDateTime: datetime readOnly
+      lastModifiedDateTime: datetime readOnly
+      createdBy: object readOnly
+      lastModifiedBy: object readOnly
+    defaults:
+      fields: {}
+      contentType: { name: Item }
+      createdDateTime: ${now()}
+      lastModifiedDateTime: ${now()}
+      createdBy: "${object('user', object('id', caller.oid, 'displayName', caller.name))}"
+      lastModifiedBy: "${object('user', object('id', caller.oid, 'displayName', caller.name))}"
+    hooks:
+      beforeCreate:
+        # Required columns are enforced; unknown fields are rejected like SharePoint does.
+        - "let(columns=query(concat('/sites/', parent._siteId, '/lists/', parent.id, '/columns')))"
+        - foreach: "filter(columns, 'x.required eq true')"
+          as: column
+          do:
+            - validate: "has(input.fields, column.name)"
+              status: 400
+              code: invalidRequest
+              message: "${concat('Field ''', column.name, ''' is required.')}"
+        - foreach: "keys(coalesce(input.fields, object()))"
+          as: field
+          do:
+            - validate: "count(filter(columns, 'x.name eq field')) gt 0 or field eq 'Title'"
+              status: 400
+              code: invalidRequest
+              message: "${concat('Field ''', field, ''' is not recognized')}"
+        # SharePoint item ids are per list, start at 1 and are never reused (the list keeps the last one issued).
+        - "let(nextItemId=int(coalesce(parent._lastItemId, 0)) add 1)"
+        - "set(id=tostring(int(nextItemId)))"
+        - "update(entity=parent, set=object('_lastItemId', int(nextItemId)))"
+        - "set(webUrl=concat(parent.webUrl, '/DispForm.aspx?ID=', item.id), _listPath=concat('/sites/', parent._siteId, '/lists/', parent.id))"
+      beforeUpdate: "set(lastModifiedDateTime=now())"
+
+  sitePage:
+    odataType: '#microsoft.graph.sitePage'
+    open: true
+    properties:
+      id: string readOnly
+      name: { type: string, required: true }
+      title: string
+      pageLayout: string
+      publishingState: object
+      webUrl: string readOnly
+      canvasLayout: object
+      createdDateTime: datetime readOnly
+    defaults:
+      pageLayout: article
+      publishingState: { level: draft, versionId: '0.1' }
+      createdDateTime: ${now()}
+      webUrl: "${concat(parent.webUrl, '/SitePages/', input.name)}"
+
+services:
+  graph:
+    resources:
+      sites:
+        collection: site
+        permissions: sites
+        keys: [id, _wellKnown, _hostPath, _hostName]
+        collectionChildren:
+          getAllSites:
+            function:
+              steps: "return(query('/sites'))"
+          add:
+            action:
+              access: manage
+              status: 201
+              steps: "create(in='/sites', value=body, as='created') | return(created)"
+        children:
+          # /sites/contoso.sharepoint.com:/sites/hr → /sites/contoso.sharepoint.com/getItemByPath?path=/sites/hr
+          getItemByPath:
+            function:
+              steps:
+                - "let(found=first(filter(query('/sites'), 'tolower(x._hostPath) eq tolower(concat(item.siteCollection.hostname, '':'', params.path))')))"
+                - validate: "found ne null"
+                  status: 404
+                  code: itemNotFound
+                  message: "Requested site could not be found"
+                - "return(found)"
+          # /sites/{host}:/{server-relative-path}:/lists|drive|drives|columns|pages[/...] navigate the addressed site.
+          getListsByPath:
+            alias: "${iif(first(filter(query('/sites'), 'endswith(tolower(x._hostPath), tolower(concat('':'', params.path)))')) eq null, '/sites/root/getItemByPath', concat('/sites/', first(filter(query('/sites'), 'endswith(tolower(x._hostPath), tolower(concat('':'', params.path)))')).id, '/lists'))}"
+          getDriveByPath:
+            alias: "${iif(first(filter(query('/sites'), 'endswith(tolower(x._hostPath), tolower(concat('':'', params.path)))')) eq null, '/sites/root/getItemByPath', concat('/sites/', first(filter(query('/sites'), 'endswith(tolower(x._hostPath), tolower(concat('':'', params.path)))')).id, '/drive'))}"
+          getDrivesByPath:
+            alias: "${iif(first(filter(query('/sites'), 'endswith(tolower(x._hostPath), tolower(concat('':'', params.path)))')) eq null, '/sites/root/getItemByPath', concat('/sites/', first(filter(query('/sites'), 'endswith(tolower(x._hostPath), tolower(concat('':'', params.path)))')).id, '/drives'))}"
+          getColumnsByPath:
+            alias: "${iif(first(filter(query('/sites'), 'endswith(tolower(x._hostPath), tolower(concat('':'', params.path)))')) eq null, '/sites/root/getItemByPath', concat('/sites/', first(filter(query('/sites'), 'endswith(tolower(x._hostPath), tolower(concat('':'', params.path)))')).id, '/columns'))}"
+          getPagesByPath:
+            alias: "${iif(first(filter(query('/sites'), 'endswith(tolower(x._hostPath), tolower(concat('':'', params.path)))')) eq null, '/sites/root/getItemByPath', concat('/sites/', first(filter(query('/sites'), 'endswith(tolower(x._hostPath), tolower(concat('':'', params.path)))')).id, '/pages'))}"
+          sites:
+            function:
+              steps: "return(filter(query('/sites'), 'x._parentSiteId eq item.id'))"
+          lists:
+            collection: list
+            orderBy: displayName
+            children:
+              columns:
+                collection: columnDefinition
+              contentTypes:
+                function:
+                  steps: "return(array(object('id', '0x01', 'name', 'Item', 'group', 'List Content Types')))"
+              items:
+                collection: listItem
+                # SharePoint only filters/sorts list items on indexed columns unless the caller opts in with
+                # `Prefer: HonorNonIndexedQueriesWarningMayFailRandomly` (documented Graph behaviour).
+                guard:
+                  - if: "request.method eq 'GET' and params.filter ne null and contains(params.filter, 'fields/') and not(contains(coalesce(header('Prefer'), ''), 'HonorNonIndexedQueriesWarningMayFailRandomly'))"
+                    then:
+                      - "let(columns=query(concat('/sites/', parent._siteId, '/lists/', parent.id, '/columns')))"
+                      - "let(referenced=distinct(mapitems(skipitems(split(concat('(', params.filter), 'fields/'), 1), 'first(split(first(split(first(split(x, '' '')), '')'')), '',''))')))"
+                      - foreach: "referenced"
+                        as: field
+                        do:
+                          - validate: "count(filter(columns, 'x.name eq field and x.indexed eq true')) gt 0"
+                            status: 400
+                            code: invalidRequest
+                            message: "${concat('Field ''', field, ''' cannot be referenced in filter or orderby as it is not indexed. Provide the ''Prefer: HonorNonIndexedQueriesWarningMayFailRandomly'' header to allow this, but be warned that such queries may fail on large lists.')}"
+                children:
+                  # GET .../items/{id}/fields reads the fieldValueSet; PATCH .../items/{id}/fields updates it.
+                  fields:
+                    alias: "${iif(request.method eq 'PATCH', 'updateFields', 'readFields')}"
+                  readFields:
+                    contextName: fields
+                    function:
+                      steps: "return(item.fields)"
+                  updateFields:
+                    contextName: fields
+                    action:
+                      method: PATCH
+                      access: write
+                      status: 200
+                      steps:
+                        - "let(columns=query(concat(item._listPath, '/columns')))"
+                        - foreach: "keys(coalesce(body, object()))"
+                          as: field
+                          do:
+                            - validate: "count(filter(columns, 'x.name eq field and x.readOnly ne true')) gt 0 or field eq 'Title'"
+                              status: 400
+                              code: invalidRequest
+                              message: "${concat('Field ''', field, ''' is not recognized')}"
+                        - foreach: "filter(columns, 'x.required eq true')"
+                          as: column
+                          do:
+                            - validate: "not(has(body, column.name)) or (prop(body, column.name) ne null and prop(body, column.name) ne '')"
+                              status: 400
+                              code: invalidRequest
+                              message: "${concat('Field ''', column.name, ''' is required.')}"
+                        - "update(entity=item, set=object('fields', body, 'lastModifiedDateTime', now(), 'lastModifiedBy', object('user', object('id', caller.oid, 'displayName', caller.name))), as='updated')"
+                        - "return(updated.fields)"
+              drive:
+                function:
+                  steps:
+                    # Only document libraries have a drive.
+                    - validate: "item.list.template eq 'documentLibrary'"
+                      status: 404
+                      code: itemNotFound
+                      message: "The list is not a document library."
+                    - "return(get(concat('/sites/', item._siteId, '/drive')))"
+          columns:
+            collection: columnDefinition
+          drive:
+            singleton: drive
+            permissions: files
+            use: driveLevel
+            children:
+              items:
+                collection: driveItem
+                keys: [id, _wellKnown]
+                use: driveItemTree
+              root:
+                alias: items/root
+          drives:
+            function:
+              steps: "return(array(get(concat('/sites/', item.id, '/drive'))))"
+          pages:
+            collection: sitePage
+            collectionChildren:
+              # GET /sites/{id}/pages/microsoft.graph.sitePage lists the site pages (type cast on the collection). The
+              # service's `namespaces: [microsoft.graph]` maps the qualified segment onto this bare name.
+              sitePage:
+                function:
+                  returns: sitePage
+                  steps: "return(query(concat('/sites/', parent.id, '/pages')))"
+            children:
+              # /pages/{id}/microsoft.graph.sitePage[/publish] (the documented v1.0 addressing; namespace-qualified).
+              sitePage:
+                alias: ""
+              publish:
+                action:
+                  access: write
+                  status: 204
+                  steps: "update(entity=item, set=object('publishingState', object('level', 'published', 'versionId', '1.0'), 'lastModifiedDateTime', now()))"
+          followers:
+            function:
+              steps: "return(filter(query('/users'), 'contains(item._followers, x.id)'))"

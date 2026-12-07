@@ -1,0 +1,801 @@
+# Microsoft Graph: Teams (teams, channels, channel messages + replies, members), chats (1:1, group, meeting),
+# chat messages, presence, joinedTeams. Message fan-out and membership checks are DSL business logic.
+permissions:
+  teams:
+    read:
+      self: [Team.ReadBasic.All, TeamSettings.Read.All, TeamSettings.ReadWrite.All, Group.Read.All, Group.ReadWrite.All, Directory.Read.All]
+      other: [Team.ReadBasic.All, TeamSettings.Read.All, TeamSettings.ReadWrite.All, Group.Read.All, Group.ReadWrite.All, Directory.Read.All]
+      app: [Team.ReadBasic.All, TeamSettings.Read.All, TeamSettings.ReadWrite.All, Group.Read.All, Group.ReadWrite.All, Directory.Read.All]
+    write:
+      self: [Team.Create, TeamSettings.ReadWrite.All, Group.ReadWrite.All, Directory.ReadWrite.All]
+      other: [Team.Create, TeamSettings.ReadWrite.All, Group.ReadWrite.All, Directory.ReadWrite.All]
+      app: [Team.Create, TeamSettings.ReadWrite.All, Group.ReadWrite.All, Directory.ReadWrite.All]
+  # Team membership (team-list-members / team-post-members / team-delete-members). Reads also accept the team read
+  # permissions above, which the Teams web client (ui/teams-web) uses for its mention candidates.
+  teamMembers:
+    read:
+      self: [TeamMember.Read.All, TeamMember.ReadWrite.All, TeamMember.ReadWriteNonOwnerRole.All, Team.ReadBasic.All, TeamSettings.Read.All, TeamSettings.ReadWrite.All, Group.Read.All, Group.ReadWrite.All, Directory.Read.All]
+      other: [TeamMember.Read.All, TeamMember.ReadWrite.All, TeamMember.ReadWriteNonOwnerRole.All, Team.ReadBasic.All, TeamSettings.Read.All, TeamSettings.ReadWrite.All, Group.Read.All, Group.ReadWrite.All, Directory.Read.All]
+      app: [TeamMember.Read.All, TeamMember.ReadWrite.All, TeamMember.ReadWriteNonOwnerRole.All, Team.ReadBasic.All, TeamSettings.Read.All, TeamSettings.ReadWrite.All, Group.Read.All, Group.ReadWrite.All, Directory.Read.All]
+    write:
+      self: [TeamMember.ReadWrite.All, TeamMember.ReadWriteNonOwnerRole.All]
+      other: [TeamMember.ReadWrite.All, TeamMember.ReadWriteNonOwnerRole.All]
+      app: [TeamMember.ReadWrite.All, TeamMember.ReadWriteNonOwnerRole.All]
+  channels:
+    read:
+      self: [Channel.ReadBasic.All, ChannelSettings.Read.All, ChannelSettings.ReadWrite.All, Group.Read.All, Group.ReadWrite.All]
+      other: [Channel.ReadBasic.All, ChannelSettings.Read.All, ChannelSettings.ReadWrite.All, Group.Read.All, Group.ReadWrite.All]
+      app: [Channel.ReadBasic.All, ChannelSettings.Read.All, ChannelSettings.ReadWrite.All, Group.Read.All, Group.ReadWrite.All]
+    write:
+      self: [Channel.Create, ChannelSettings.ReadWrite.All, Group.ReadWrite.All]
+      other: [Channel.Create, ChannelSettings.ReadWrite.All, Group.ReadWrite.All]
+      app: [Channel.Create, ChannelSettings.ReadWrite.All, Group.ReadWrite.All]
+  channelMessages:
+    read:
+      self: [ChannelMessage.Read.All, Group.Read.All, Group.ReadWrite.All]
+      other: [ChannelMessage.Read.All, Group.Read.All, Group.ReadWrite.All]
+      app: [ChannelMessage.Read.All]
+    write:
+      self: [ChannelMessage.Send, ChannelMessage.ReadWrite, Group.ReadWrite.All]
+      other: [ChannelMessage.Send, ChannelMessage.ReadWrite, Group.ReadWrite.All]
+      app: [Teamwork.Migrate.All, ChannelMessage.ReadWrite.All]
+  chats:
+    read:
+      self: [Chat.ReadBasic, Chat.Read, Chat.ReadWrite]
+      other: [Chat.ReadBasic, Chat.Read, Chat.ReadWrite]
+      app: [Chat.ReadBasic.All, Chat.Read.All, Chat.ReadWrite.All]
+    write:
+      self: [Chat.Create, Chat.ReadWrite, ChatMessage.Send]
+      other: [Chat.Create, Chat.ReadWrite, ChatMessage.Send]
+      app: [Chat.Create, Chat.ReadWrite.All, Teamwork.Migrate.All]
+  presence:
+    read:
+      self: [Presence.Read, Presence.Read.All, Presence.ReadWrite]
+      other: [Presence.Read.All]
+      app: [Presence.Read.All, Presence.ReadWrite.All]
+    write:
+      self: [Presence.ReadWrite]
+      other: [Presence.ReadWrite]
+      app: [Presence.ReadWrite.All]
+  # Teams apps (bots) in the org catalog and their installations in personal scope, chats and teams.
+  appCatalog:
+    read:
+      self: [AppCatalog.Read.All, AppCatalog.ReadWrite.All, AppCatalog.Submit, Directory.Read.All]
+      other: [AppCatalog.Read.All, AppCatalog.ReadWrite.All, AppCatalog.Submit, Directory.Read.All]
+      app: [AppCatalog.Read.All, AppCatalog.ReadWrite.All, Directory.Read.All]
+    write:
+      self: [AppCatalog.ReadWrite.All, AppCatalog.Submit]
+      other: [AppCatalog.ReadWrite.All]
+      app: [AppCatalog.ReadWrite.All]
+  teamsAppInstallations:
+    read:
+      self: [TeamsAppInstallation.ReadForUser, TeamsAppInstallation.ReadWriteForUser, TeamsAppInstallation.ReadWriteSelfForUser, TeamsAppInstallation.ReadForChat, TeamsAppInstallation.ReadWriteForChat, TeamsAppInstallation.ReadWriteSelfForChat, TeamsAppInstallation.ReadForTeam, TeamsAppInstallation.ReadWriteForTeam, TeamsAppInstallation.ReadWriteSelfForTeam]
+      other: [TeamsAppInstallation.ReadForUser, TeamsAppInstallation.ReadWriteForUser, TeamsAppInstallation.ReadForChat, TeamsAppInstallation.ReadWriteForChat, TeamsAppInstallation.ReadForTeam, TeamsAppInstallation.ReadWriteForTeam]
+      app: [TeamsAppInstallation.ReadForUser.All, TeamsAppInstallation.ReadWriteForUser.All, TeamsAppInstallation.ReadForChat.All, TeamsAppInstallation.ReadWriteForChat.All, TeamsAppInstallation.ReadForTeam.All, TeamsAppInstallation.ReadWriteForTeam.All]
+    write:
+      self: [TeamsAppInstallation.ReadWriteForUser, TeamsAppInstallation.ReadWriteSelfForUser, TeamsAppInstallation.ReadWriteForChat, TeamsAppInstallation.ReadWriteSelfForChat, TeamsAppInstallation.ReadWriteForTeam, TeamsAppInstallation.ReadWriteSelfForTeam]
+      other: [TeamsAppInstallation.ReadWriteForUser, TeamsAppInstallation.ReadWriteForChat, TeamsAppInstallation.ReadWriteForTeam]
+      app: [TeamsAppInstallation.ReadWriteForUser.All, TeamsAppInstallation.ReadWriteForChat.All, TeamsAppInstallation.ReadWriteForTeam.All]
+
+types:
+  team:
+    odataType: '#microsoft.graph.team'
+    open: true
+    # Update team: 204 No Content.
+    updateResponse: noContent
+    properties:
+      id: string readOnly
+      # Required, except when the team is created from a group (group@odata.bind), which supplies it (beforeCreate).
+      displayName: string
+      description: string
+      visibility: { type: string, enum: [private, public, hiddenMembership] }
+      webUrl: string readOnly
+      isArchived: boolean readOnly
+      createdDateTime: datetime readOnly
+      memberSettings: object
+      messagingSettings: object
+      funSettings: object
+      internalId: string readOnly
+    defaults:
+      visibility: private
+      isArchived: false
+      createdDateTime: ${now()}
+      internalId: "${concat('19:', newid('hex'), '@thread.tacv2')}"
+      memberSettings: { allowCreateUpdateChannels: true, allowDeleteChannels: true, allowAddRemoveApps: true }
+      messagingSettings: { allowUserEditMessages: true, allowUserDeleteMessages: true }
+      funSettings: { allowGiphy: true, giphyContentRating: moderate }
+    hooks:
+      # POST /teams (team-post) creates the backing Microsoft 365 group, or team-enables the group named by
+      # `group@odata.bind` (same id; name, visibility and members come from the group), plus its General channel.
+      beforeCreate:
+        - "let(groupRef=coalesce(input.groupId, last(split(replace(replace(coalesce(prop(input, 'group@odata.bind'), ''), '''', '/'), ')', ''), '/'))))"
+        - "let(existingGroup=get(concat('/groups/', coalesce(groupRef, item.id))))"
+        - validate: "groupRef eq null or existingGroup ne null"
+          status: 404
+          code: NotFound
+          message: "${concat('The group ', coalesce(groupRef, ''), ' was not found.')}"
+        # team-post: with group@odata.bind, displayName, visibility, specialization, members@odata.bind and
+        # firstChannelName are inherited/unsupported and return an error.
+        - validate: "groupRef eq null or (input.displayName eq null and input.visibility eq null and input.specialization eq null and input.firstChannelName eq null and prop(input, 'members@odata.bind') eq null)"
+          status: 400
+          code: BadRequest
+          message: "A team created from a group inherits displayName, visibility, specialization and members from the group; remove them (and firstChannelName) from the request."
+        - validate: "existingGroup ne null or item.displayName ne null"
+          status: 400
+          code: ErrorInvalidRequest
+          message: "The property 'displayName' is required."
+        # members: aadUserConversationMembers bound by `user@odata.bind` (.../users('{id}'), .../users/{id}, UPN) or userId.
+        - "let(createMembers=array())"
+        - foreach: "iif(existingGroup eq null, coalesce(input.members, array()), array())"
+          as: m
+          do:
+            - "let(person=get(concat('/users/', coalesce(m.userId, last(split(replace(replace(coalesce(prop(m, 'user@odata.bind'), ''), '''', '/'), ')', ''), '/')), '-'))))"
+            - validate: "person ne null"
+              status: 404
+              code: NotFound
+              message: "The user could not be found."
+            - "assign(createMembers=append(createMembers, object('userId', person.id, 'isOwner', contains(coalesce(m.roles, array()), 'owner'))))"
+        # A delegated creator becomes an owner (and member) of the new team; app-only callers name the owners in members.
+        - "let(creatorId=iif(caller.isAppOnly eq true, null, caller.oid))"
+        - "let(memberIds=filter(distinct(append(select(createMembers, 'userId'), creatorId)), 'x ne null'))"
+        - "let(ownerIds=filter(distinct(append(select(filter(createMembers, 'x.isOwner eq true'), 'userId'), creatorId)), 'x ne null'))"
+        - "create(in='/groups', value=object('id', item.id, 'displayName', item.displayName, 'description', item.description, 'mailNickname', replace(item.displayName, ' ', ''), 'mailEnabled', true, 'securityEnabled', false, 'groupTypes', array('Unified'), 'visibility', iif(item.visibility eq 'public', 'Public', iif(item.visibility eq 'hiddenMembership', 'HiddenMembership', 'Private')), 'resourceProvisioningOptions', array('Team'), '_members', memberIds, '_owners', ownerIds), when=existingGroup eq null)"
+        - "update(entity=existingGroup, set=object('resourceProvisioningOptions', distinct(append(coalesce(existingGroup.resourceProvisioningOptions, array()), 'Team'))), when=existingGroup ne null)"
+        - "set(id=existingGroup.id, displayName=existingGroup.displayName, description=coalesce(input.description, existingGroup.description), visibility=iif(existingGroup.visibility eq 'Public', 'public', iif(existingGroup.visibility eq 'HiddenMembership', 'hiddenMembership', 'private')), when=existingGroup ne null)"
+        - "set(webUrl=concat('https://teams.microsoft.com/l/team/', item.internalId, '/conversations?groupId=', item.id, '&tenantId=', tenant.id))"
+        # Create-time input (template, group binding, members, first channel name) is not a team property.
+        - unset: [members, template@odata.bind, group@odata.bind, members@odata.bind, groupId, firstChannelName]
+      afterCreate:
+        - "create(in='/teams/${item.id}/channels', value=object('displayName', coalesce(input.firstChannelName, 'General'), 'membershipType', 'standard', 'isFavoriteByDefault', true, '_isGeneral', true))"
+        - "let(syncTeamId=item.id) | run(syncTeamMembers)"
+        # Team creation is a teamsAsyncOperation (already succeeded here); POST /teams answers 202 with its location.
+        - "create(in='/teams/${item.id}/operations', value=object('_operationType', iif(existingGroup eq null, 'createTeam', 'teamifyGroup'), 'targetResourceId', item.id, 'targetResourceLocation', concat('/teams(''', item.id, ''')')), as='teamOperation')"
+        - respond:
+            status: 202
+            headers:
+              Location: "${concat('/teams(''', item.id, ''')/operations(''', teamOperation.id, ''')')}"
+              Content-Location: "${concat('/teams(''', item.id, ''')')}"
+          when: "request.method eq 'POST' and matches(request.path, '/teams/?$')"
+      # An archived team is read-only: its name, description and settings cannot change until it is unarchived.
+      beforeUpdate:
+        - "let(activeTeamId=item.id) | run(requireActiveTeam)"
+      afterDelete: "delete(at='/groups/${item.id}')"
+
+  # Long-running Teams operations (create, teamify, archive, unarchive), addressed by the Location header of the 202.
+  teamsAsyncOperation:
+    odataType: '#microsoft.graph.teamsAsyncOperation'
+    open: true
+    properties:
+      id: string readOnly
+      # teamifyGroup and the channel operations are evolvable enum members (Prefer: include-unknown-enum-members).
+      operationType: { type: string, computed: "iif(contains(array('teamifyGroup', 'createChannel', 'archiveChannel', 'unarchiveChannel'), item._operationType) and contains(coalesce(header('Prefer'), ''), 'include-unknown-enum-members') eq false, 'unknownFutureValue', item._operationType)" }
+      status: string readOnly
+      targetResourceId: string readOnly
+      targetResourceLocation: string readOnly
+      attemptsCount: integer readOnly
+      createdDateTime: datetime readOnly
+      lastActionDateTime: datetime readOnly
+      error: object readOnly
+    defaults:
+      status: succeeded
+      attemptsCount: 1
+      error: null
+      createdDateTime: ${now()}
+      lastActionDateTime: ${now()}
+
+  channel:
+    odataType: '#microsoft.graph.channel'
+    open: true
+    # Update channel (channel-patch): 204 No Content.
+    updateResponse: noContent
+    properties:
+      id: string readOnly
+      displayName: { type: string, required: true }
+      description: string
+      membershipType: { type: string, enum: [standard, private, shared] }
+      email: string readOnly
+      webUrl: string readOnly
+      createdDateTime: datetime readOnly
+    defaults:
+      membershipType: standard
+      createdDateTime: ${now()}
+      _teamId: ${parent.id}
+      id: "${concat('19:', newid('hex'), '@thread.tacv2')}"
+      email: ''
+    hooks:
+      beforeCreate:
+        # No new channels in an archived team.
+        - "let(activeTeamId=parent.id) | run(requireActiveTeam)"
+        - validate: "count(filter(query(concat('/teams/', parent.id, '/channels')), 'tolower(x.displayName) eq tolower(item.displayName)')) eq 0"
+          status: 409
+          code: NameAlreadyExists
+          message: "Channel name already existed, please use other name."
+        - "set(webUrl=concat('https://teams.microsoft.com/l/channel/', item.id, '/', replace(item.displayName, ' ', '%20'), '?groupId=', parent.id, '&tenantId=', tenant.id))"
+      beforeUpdate:
+        - "let(activeTeamId=item._teamId) | run(requireActiveTeam)"
+      beforeDelete:
+        - validate: "item._isGeneral ne true"
+          status: 400
+          code: BadRequest
+          message: "Cannot delete the General channel."
+
+  chatMessage:
+    odataType: '#microsoft.graph.chatMessage'
+    idFormat: teamsmessage
+    open: true
+    # Update chatMessage (chatmessage-update): 204 No Content for delegated callers; app-only callers get 200 (afterUpdate).
+    updateResponse: noContent
+    properties:
+      id: string readOnly
+      body: { type: object, required: true }
+      subject: string
+      summary: string
+      importance: { type: string, enum: [normal, high, urgent] }
+      messageType: string readOnly
+      from: object readOnly
+      createdDateTime: datetime readOnly
+      lastModifiedDateTime: datetime readOnly
+      lastEditedDateTime: datetime readOnly
+      deletedDateTime: datetime readOnly
+      replyToId: string readOnly
+      chatId: string readOnly
+      channelIdentity: object readOnly
+      mentions: array
+      attachments: array
+      reactions: array readOnly
+      webUrl: string readOnly
+    defaults:
+      importance: normal
+      messageType: message
+      mentions: []
+      attachments: []
+      reactions: []
+      # Graph stamps chat messages with millisecond precision.
+      createdDateTime: ${now('ms')}
+      lastModifiedDateTime: ${now('ms')}
+      from: "${object('user', object('id', caller.oid, 'displayName', coalesce(caller.name, lookup('/users', 'id', caller.oid).displayName), 'userIdentityType', 'aadUser', 'tenantId', tenant.id))}"
+    hooks:
+      # chatMessageFromIdentitySet: application/device/user always present; a user is a teamworkUserIdentity.
+      beforeCreate: "set(from=merge(object('application', null, 'device', null, 'user', null), item.from, iif(item.from.user ne null, object('user', merge(object('userIdentityType', 'aadUser', 'tenantId', tenant.id), item.from.user)), object())), when=item.from ne null)"
+      # Channel messages of an archived team cannot be edited.
+      beforeUpdate:
+        - "let(activeTeamId=item.channelIdentity.teamId) | run(requireActiveTeam)"
+        - "set(lastModifiedDateTime=now('ms'), lastEditedDateTime=now('ms'))"
+      afterUpdate:
+        - respond: { status: 200, body: "${item}" }
+          when: "caller.isAppOnly eq true"
+
+  conversationMember:
+    odataType: '#microsoft.graph.aadUserConversationMember'
+    annotate: true
+    open: true
+    properties:
+      id: string readOnly
+      roles: array
+      displayName: string readOnly
+      userId: string
+      email: string readOnly
+      visibleHistoryStartDateTime: datetime
+    defaults:
+      roles: []
+      visibleHistoryStartDateTime: '0001-01-01T00:00:00Z'
+    hooks:
+      beforeCreate:
+        # The member is `userId` or `user@odata.bind` in either URL form: .../users('{id|upn}') or .../users/{id|upn}.
+        - "let(memberUserId=coalesce(input.userId, last(split(replace(replace(coalesce(prop(input, 'user@odata.bind'), ''), '''', '/'), ')', ''), '/'))))"
+        - "let(person=get(concat('/users/', coalesce(memberUserId, '-'))))"
+        - validate: "person ne null"
+          status: 404
+          code: NotFound
+          message: "The user could not be found."
+        - "set(userId=person.id, displayName=person.displayName, email=person.mail, tenantId=tenant.id, id=concat(hash(parent.id, person.id)))"
+        - "unset(user@odata.bind)"
+
+  chat:
+    odataType: '#microsoft.graph.chat'
+    open: true
+    properties:
+      id: string readOnly
+      topic: string
+      chatType: { type: string, enum: [oneOnOne, group, meeting], required: true }
+      createdDateTime: datetime readOnly
+      lastUpdatedDateTime: datetime readOnly
+      webUrl: string readOnly
+      tenantId: string readOnly
+      onlineMeetingInfo: object readOnly
+      # The signed-in user's view of the chat (markChatReadForUser / hideForUser keep it per user).
+      viewpoint: { type: object, computed: "object('isHidden', contains(coalesce(item._hiddenFor, array()), coalesce(caller.oid, '')), 'lastMessageReadDateTime', prop(coalesce(item._readBy, object()), coalesce(caller.oid, '')))" }
+    defaults:
+      createdDateTime: ${now()}
+      lastUpdatedDateTime: ${now()}
+      tenantId: ${tenant.id}
+      id: "${concat('19:', newid('hex'), iif(input.chatType eq 'oneOnOne', '@unq.gbl.spaces', '@thread.v2'))}"
+    # $expand-only navigation: chatMessageInfo of the newest message (kept by the messages afterCreate hook).
+    navigation:
+      lastMessagePreview: "iif(item._lastMessagePreview eq null, null, merge(object('isDeleted', false, 'messageType', 'message', 'eventDetail', null), item._lastMessagePreview))"
+    hooks:
+      beforeCreate:
+        - "let(memberIds=mapitems(coalesce(input.members, array()), 'replace(replace(last(split(coalesce(m.user@odata.bind, m.userId, ''''), ''/'')), ''users('''''', ''''), '''''')'', '''')', 'm'))"
+        # A user's 1:1 chat with a bot (created by a personal app installation) has one user member and `_botAppId`.
+        - validate: "input.chatType ne 'oneOnOne' or count(memberIds) eq 2 or (input._botAppId ne null and count(memberIds) eq 1)"
+          status: 400
+          code: BadRequest
+          message: "A one-on-one chat must have exactly two members."
+        # 1:1 chats are unique per pair: return the existing chat instead of creating a duplicate.
+        - "let(existing=iif(input._botAppId eq null, first(filter(query('/chats'), 'x.chatType eq ''oneOnOne'' and x._botAppId eq null and count(filter(x._memberIds, ''contains(memberIds, y)'', ''y'')) eq 2')), null))"
+        - "respond(status=201, body=existing, when=input.chatType eq 'oneOnOne' and existing ne null)"
+        - "set(_memberIds=memberIds, webUrl=concat('https://teams.microsoft.com/l/chat/', item.id, '/0?tenantId=', tenant.id))"
+        - "unset(members)"
+      afterCreate:
+        - foreach: "item._memberIds"
+          as: memberId
+          do: "create(in='/chats/${item.id}/members', value=object('userId', memberId, 'roles', array('owner')))"
+
+  presence:
+    odataType: '#microsoft.graph.presence'
+    open: true
+    properties:
+      id: string readOnly
+      availability: { type: string, enum: [Available, AvailableIdle, Away, BeRightBack, Busy, BusyIdle, DoNotDisturb, Offline, PresenceUnknown] }
+      activity: string
+      statusMessage: object
+    defaults:
+      availability: Available
+      activity: Available
+
+  userTeamwork:
+    odataType: '#microsoft.graph.userTeamwork'
+    open: true
+    properties:
+      id: string readOnly
+      locale: string
+      region: string
+    defaults:
+      locale: en-US
+      region: EMEA
+
+  # Org app catalog (appCatalogs/teamsApps). A definition with `bot: { id }` makes the app a bot: the Teams channel
+  # (packs/teams-bots.yaml) delivers activities to the Azure Bot registered for that app id.
+  teamsApp:
+    odataType: '#microsoft.graph.teamsApp'
+    open: true
+    properties:
+      id: string readOnly
+      externalId: string
+      displayName: { type: string, required: true }
+      distributionMethod: { type: string, enum: [store, organization, sideloaded, unknownFutureValue] }
+    defaults:
+      distributionMethod: organization
+
+  teamsAppDefinition:
+    odataType: '#microsoft.graph.teamsAppDefinition'
+    open: true
+    properties:
+      id: string readOnly
+      teamsAppId: string readOnly
+      displayName: string
+      version: string
+      publishingState: { type: string, enum: [submitted, rejected, published, unknownFutureValue] }
+      shortDescription: string
+      description: string
+      lastModifiedDateTime: datetime readOnly
+      bot: object
+      authorization: object
+    defaults:
+      teamsAppId: ${parent.id}
+      publishingState: published
+      version: 1.0.0
+      lastModifiedDateTime: ${now()}
+
+  # Installation in personal scope (users/{id}/teamwork/installedApps), a chat or a team. POST takes
+  # `teamsApp@odata.bind`; the app and its definition are resolved here, scope checks are on each route.
+  teamsAppInstallation:
+    odataType: '#microsoft.graph.teamsAppInstallation'
+    open: true
+    properties:
+      id: string readOnly
+      teamsApp: object readOnly
+      teamsAppDefinition: object readOnly
+      consentedPermissionSet: object
+    hooks:
+      beforeCreate:
+        - "let(appRef=last(split(replace(replace(coalesce(input.teamsApp@odata.bind, ''), '(''', '/'), ''')', ''), '/')))"
+        - "let(app=lookup('/appCatalogs/teamsApps', 'id', coalesce(input._appId, appRef)))"
+        - validate: "app ne null"
+          status: 404
+          code: NotFound
+          message: "${concat('Teams app ', coalesce(appRef, ''), ' was not found in the app catalog.')}"
+        - "let(definition=first(query(concat('/appCatalogs/teamsApps/', app.id, '/appDefinitions'))))"
+        - "set(teamsApp=object('id', app.id, 'externalId', app.externalId, 'displayName', app.displayName, 'distributionMethod', app.distributionMethod), teamsAppDefinition=object('id', definition.id, 'teamsAppId', app.id, 'displayName', definition.displayName, 'version', definition.version, 'bot', definition.bot), consentedPermissionSet=coalesce(input.consentedPermissionSet, object('resourceSpecificPermissions', array())), _appId=app.id, _botId=definition.bot.id)"
+        - "unset(teamsApp@odata.bind)"
+
+programs:
+  # Guards (route = entities addressed along the request path). Delegated callers only reach chats and team
+  # channels they belong to (Graph: 403); app-only callers are scoped by their application permissions instead.
+  chatMembersOnly:
+    - validate: "route.chats eq null or caller.isAppOnly eq true or caller.isSystem eq true or contains(coalesce(route.chats._memberIds, array()), caller.oid)"
+      status: 403
+      code: Forbidden
+      message: "Forbidden: the caller is not a member of this chat."
+  teamMembersOnly:
+    - "let(teamGroup=get(concat('/groups/', route.teams.id)))"
+    - validate: "route.teams eq null or caller.isAppOnly eq true or caller.isSystem eq true or contains(coalesce(teamGroup._members, array()), caller.oid) or contains(coalesce(teamGroup._owners, array()), caller.oid)"
+      status: 403
+      code: Forbidden
+      message: "Forbidden: the caller is not a member of this team."
+  # chatMessage reactions: one reaction of a type per user (setReaction / unsetReaction on chat and channel messages).
+  setReaction:
+    - validate: "body.reactionType ne null"
+      status: 400
+      code: BadRequest
+      message: "reactionType is required."
+    - "let(activeTeamId=item.channelIdentity.teamId) | run(requireActiveTeam)"
+    - "update(entity=item, set=object('reactions', append(filter(coalesce(item.reactions, array()), 'x.user.user.id ne caller.oid or x.reactionType ne body.reactionType'), object('reactionType', body.reactionType, 'displayName', null, 'reactionContentUrl', null, 'createdDateTime', now('ms'), 'user', object('application', null, 'device', null, 'user', object('id', caller.oid, 'displayName', coalesce(caller.name, lookup('/users', 'id', caller.oid).displayName), 'userIdentityType', 'aadUser', 'tenantId', tenant.id))))))"
+  unsetReaction:
+    - validate: "body.reactionType ne null"
+      status: 400
+      code: BadRequest
+      message: "reactionType is required."
+    - "let(activeTeamId=item.channelIdentity.teamId) | run(requireActiveTeam)"
+    - "update(entity=item, set=object('reactions', filter(coalesce(item.reactions, array()), 'x.user.user.id ne caller.oid or x.reactionType ne body.reactionType')))"
+  # Body `user: { id, tenantId }` of the per-user chat actions: required, and the signed-in user for delegated calls.
+  forSignedInUser:
+    - validate: "body.user.id ne null"
+      status: 400
+      code: BadRequest
+      message: "The user property is required."
+    - validate: "caller.isAppOnly eq true or caller.isSystem eq true or body.user.id eq caller.oid"
+      status: 403
+      code: Forbidden
+      message: "Forbidden: a delegated caller can only change their own view of the chat."
+  # An archived team is read-only (team-archive): no posts, replies, reactions or edits in its channels, no new or
+  # changed channels and no team setting changes until it is unarchived. Membership changes stay allowed.
+  # Input: activeTeamId (null for chat messages, which always pass).
+  requireActiveTeam:
+    - validate: "get(concat('/teams/', coalesce(activeTeamId, '-'))).isArchived ne true"
+      status: 403
+      code: Forbidden
+      message: "The team is archived and read-only. Unarchive the team to post, react or change its channels and settings."
+  # Team membership lives on the team's Microsoft 365 group (`_members`/`_owners`), which drives access everywhere
+  # (channels, joinedTeams, bots, search). The stored conversationMembers under /teams/{id}/members mirror it: this
+  # reconciles them (members added/removed through the group, owner role changes). Input: syncTeamId.
+  syncTeamMembers:
+    - "let(syncGroup=get(concat('/groups/', syncTeamId)))"
+    - "let(syncPath=concat('/teams/', syncTeamId, '/members'))"
+    - "let(syncOwners=coalesce(syncGroup._owners, array()))"
+    - "let(syncIds=distinct(concat(coalesce(syncGroup._members, array()), syncOwners)))"
+    - "let(syncStored=query(syncPath))"
+    - foreach: "filter(syncStored, 'contains(syncIds, x.userId) eq false')"
+      as: staleMember
+      do: "delete(entity=staleMember)"
+    - foreach: "filter(syncIds, 'count(filter(syncStored, ''y.userId eq x'', ''y'')) eq 0 and get(concat(''/users/'', x)) ne null')"
+      as: missingId
+      do: "create(in=syncPath, value=object('userId', missingId, 'roles', iif(contains(syncOwners, missingId), array('owner'), array())))"
+    - foreach: "filter(syncStored, 'contains(syncIds, x.userId) and contains(coalesce(x.roles, array()), ''owner'') ne contains(syncOwners, x.userId)')"
+      as: roleMember
+      do: "update(entity=roleMember, set=object('roles', iif(contains(syncOwners, roleMember.userId), array('owner'), array())), merge=false)"
+  # Adding, changing or removing team members (delegated): only an owner of the team may (apps act by permission).
+  requireTeamOwner:
+    - validate: "request.method eq 'GET' or caller.isAppOnly eq true or caller.isSystem eq true or contains(coalesce(get(concat('/groups/', route.teams.id))._owners, array()), caller.oid)"
+      status: 403
+      code: Forbidden
+      message: "Forbidden: only an owner of the team can change its membership."
+
+services:
+  graph:
+    resources:
+      teams:
+        collection: team
+        permissions: teams
+        collectionChildren:
+          getAllMessages:
+            permissions: channelMessages
+            function:
+              steps: "return(flatten(mapitems(query('/teams'), 'flatten(mapitems(query(concat(''/teams/'', t.id, ''/channels'')), ''query(concat(''''/teams/'''', t.id, ''''/channels/'''', c.id, ''''/messages''''))'', ''c''))', 't')))"
+        children:
+          channels:
+            collection: channel
+            permissions: channels
+            keys: [id, displayName]
+            guard: "run(teamMembersOnly)"
+            collectionChildren:
+              getAllMessages:
+                permissions: channelMessages
+                function:
+                  steps: "return(flatten(mapitems(query(concat('/teams/', parent.id, '/channels')), 'query(concat(''/teams/'', parent.id, ''/channels/'', c.id, ''/messages''))', 'c')))"
+            children:
+              messages:
+                collection: chatMessage
+                permissions: channelMessages
+                orderBy: createdDateTime desc, id desc
+                pageSize: 20
+                # GET .../messages/delta: root posts (replies live under their post), with deltaLink rounds.
+                delta: true
+                hooks:
+                  beforeCreate:
+                    - "let(activeTeamId=parent._teamId) | run(requireActiveTeam)"
+                    - "set(channelIdentity=object('teamId', parent._teamId, 'channelId', parent.id), webUrl=concat('https://teams.microsoft.com/l/message/', parent.id, '/', item.id))"
+                children:
+                  # Replies are stored under their root post, so the channel's message list holds root posts only
+                  # (Graph: replies come from /replies or $expand=replies).
+                  replies:
+                    collection: chatMessage
+                    orderBy: createdDateTime, id
+                    children:
+                      setReaction: { action: { access: write, status: 204, steps: "run(setReaction)" } }
+                      unsetReaction: { action: { access: write, status: 204, steps: "run(unsetReaction)" } }
+                    hooks:
+                      beforeCreate:
+                        - "let(activeTeamId=parent.channelIdentity.teamId) | run(requireActiveTeam)"
+                        - "set(replyToId=parent.id, channelIdentity=parent.channelIdentity, webUrl=concat('https://teams.microsoft.com/l/message/', parent.channelIdentity.channelId, '/', item.id, '?parentMessageId=', parent.id))"
+                  softDelete:
+                    action:
+                      access: write
+                      status: 204
+                      steps: "update(entity=item, set=object('deletedDateTime', now(), 'body', object('contentType', 'text', 'content', '')))"
+                  undoSoftDelete:
+                    action:
+                      access: write
+                      status: 204
+                      steps: "update(entity=item, set=object('deletedDateTime', null))"
+                  setReaction: { action: { access: write, status: 204, steps: "run(setReaction)" } }
+                  unsetReaction: { action: { access: write, status: 204, steps: "run(unsetReaction)" } }
+              members:
+                collection: conversationMember
+              filesFolder:
+                function:
+                  steps: "return(get(concat('/groups/', parent.id, '/drive/root')))"
+              primaryChannel:
+                function:
+                  steps: "return(first(filter(query(concat('/teams/', parent.id, '/channels')), 'x._isGeneral eq true')))"
+          primaryChannel:
+            function:
+              steps: "return(first(filter(query(concat('/teams/', item.id, '/channels')), 'x._isGeneral eq true')))"
+          # Team members (aadUserConversationMember): mirrors of the team group's members/owners (see syncTeamMembers,
+          # which the guard runs before every request here). POST adds to the group (owner role → owners as well),
+          # PATCH roles moves between member and owner, DELETE removes from the group.
+          members:
+            collection: conversationMember
+            permissions: teamMembers
+            guard:
+              - "let(syncTeamId=route.teams.id) | run(syncTeamMembers)"
+              - run: requireTeamOwner
+            hooks:
+              beforeCreate:
+                # Only TeamMember.ReadWrite.All may grant the owner role (TeamMember.ReadWriteNonOwnerRole.All may not).
+                - validate: "contains(coalesce(input.roles, array()), 'owner') eq false or caller.isSystem eq true or contains(caller.scopes, 'TeamMember.ReadWrite.All') or contains(caller.roles, 'TeamMember.ReadWrite.All')"
+                  status: 403
+                  code: Forbidden
+                  message: "Adding a member with the owner role requires TeamMember.ReadWrite.All."
+              afterCreate:
+                - "let(memberGroup=get(concat('/groups/', parent.id)))"
+                - "update(entity=memberGroup, set=object('_members', distinct(append(coalesce(memberGroup._members, array()), item.userId)), '_owners', iif(contains(coalesce(item.roles, array()), 'owner'), distinct(append(coalesce(memberGroup._owners, array()), item.userId)), coalesce(memberGroup._owners, array()))), merge=false)"
+              afterUpdate:
+                - "let(memberGroup=get(concat('/groups/', parent.id)))"
+                - "update(entity=memberGroup, set=object('_owners', iif(contains(coalesce(item.roles, array()), 'owner'), distinct(append(coalesce(memberGroup._owners, array()), item.userId)), filter(coalesce(memberGroup._owners, array()), 'x ne item.userId'))), merge=false)"
+              afterDelete:
+                - "let(memberGroup=get(concat('/groups/', parent.id)))"
+                - "update(entity=memberGroup, set=object('_members', filter(coalesce(memberGroup._members, array()), 'x ne item.userId'), '_owners', filter(coalesce(memberGroup._owners, array()), 'x ne item.userId')), merge=false)"
+          # teamsAsyncOperation records (create, teamify, archive, unarchive): GET .../operations/{id} (Location of the 202).
+          operations:
+            collection: teamsAsyncOperation
+            deny: [POST, PATCH, PUT, DELETE]
+          archive:
+            action:
+              access: write
+              status: 202
+              steps:
+                - "update(entity=item, set=object('isArchived', true))"
+                - "create(in='/teams/${item.id}/operations', value=object('_operationType', 'archiveTeam', 'targetResourceId', item.id, 'targetResourceLocation', concat('/teams(''', item.id, ''')')), as='archiveOperation')"
+                - respond:
+                    status: 202
+                    headers: { Location: "${concat('/teams(''', item.id, ''')/operations(''', archiveOperation.id, ''')')}" }
+          unarchive:
+            action:
+              access: write
+              status: 202
+              steps:
+                - "update(entity=item, set=object('isArchived', false))"
+                - "create(in='/teams/${item.id}/operations', value=object('_operationType', 'unarchiveTeam', 'targetResourceId', item.id, 'targetResourceLocation', concat('/teams(''', item.id, ''')')), as='unarchiveOperation')"
+                - respond:
+                    status: 202
+                    headers: { Location: "${concat('/teams(''', item.id, ''')/operations(''', unarchiveOperation.id, ''')')}" }
+          installedApps:
+            collection: teamsAppInstallation
+            permissions: teamsAppInstallations
+            hooks:
+              beforeCreate:
+                - validate: "caller.isAppOnly eq true or caller.isSystem eq true or contains(get(concat('/groups/', parent.id))._members, caller.oid) or contains(get(concat('/groups/', parent.id))._owners, caller.oid)"
+                  status: 403
+                  code: Forbidden
+                  message: "Forbidden: the caller is not a member of this team."
+                - validate: "count(filter(query(concat('/teams/', parent.id, '/installedApps')), 'x._appId eq item._appId')) eq 0"
+                  status: 409
+                  code: Conflict
+                  message: "The app is already installed in this team."
+                - "set(_scope='team', _scopeId=parent.id)"
+
+      chats:
+        collection: chat
+        permissions: chats
+        orderBy: lastUpdatedDateTime desc
+        guard: "run(chatMembersOnly)"
+        # Delegated GET /chats lists the signed-in user's chats only.
+        listWhere: "caller.isAppOnly eq true or caller.isSystem eq true or contains(coalesce(item._memberIds, array()), caller.oid)"
+        children:
+          members:
+            collection: conversationMember
+            hooks:
+              # Membership drives visibility (chatMembersOnly, /me/chats): keep `_memberIds` in step.
+              afterCreate: "update(entity=parent, set=object('_memberIds', distinct(append(coalesce(parent._memberIds, array()), item.userId))))"
+              afterDelete: "update(entity=parent, set=object('_memberIds', filter(coalesce(parent._memberIds, array()), 'x ne item.userId')))"
+          messages:
+            collection: chatMessage
+            orderBy: createdDateTime desc, id desc
+            pageSize: 20
+            hooks:
+              beforeCreate:
+                - "set(chatId=parent.id, webUrl=concat('https://teams.microsoft.com/l/message/', parent.id, '/', item.id, '?context=%7B%22contextType%22%3A%22chat%22%7D'))"
+              # The chat moves up the list, previews this message, and the sender has read up to it.
+              afterCreate: "update(entity=parent, set=object('lastUpdatedDateTime', item.createdDateTime, '_lastMessagePreview', object('id', item.id, 'createdDateTime', item.createdDateTime, 'body', item.body, 'from', item.from), '_readBy', merge(coalesce(parent._readBy, object()), iif(item.from.user.id ne null, object(item.from.user.id, item.createdDateTime), object()))))"
+            children:
+              setReaction: { action: { access: write, status: 204, steps: "run(setReaction)" } }
+              unsetReaction: { action: { access: write, status: 204, steps: "run(unsetReaction)" } }
+          # Apps (bots) installed in the chat; a bot in a group chat receives the messages that @mention it.
+          installedApps:
+            collection: teamsAppInstallation
+            permissions: teamsAppInstallations
+            hooks:
+              beforeCreate:
+                - validate: "caller.isAppOnly eq true or caller.isSystem eq true or contains(parent._memberIds, caller.oid)"
+                  status: 403
+                  code: Forbidden
+                  message: "Forbidden: the caller is not a member of this chat."
+                - validate: "count(filter(query(concat('/chats/', parent.id, '/installedApps')), 'x._appId eq item._appId')) eq 0"
+                  status: 409
+                  code: Conflict
+                  message: "The app is already installed in this chat."
+                - "set(_scope='groupChat', _scopeId=parent.id)"
+          sendActivityNotification:
+            action:
+              access: write
+              status: 204
+              steps: "log(concat('activity notification: ', body.topic.value))"
+          # Per-user read state and visibility (chat.viewpoint). Delegated callers act for themselves only.
+          markChatReadForUser:
+            action:
+              access: write
+              status: 204
+              steps:
+                - run: forSignedInUser
+                - "update(entity=item, set=object('_readBy', merge(coalesce(item._readBy, object()), object(body.user.id, now('ms')))))"
+          markChatUnreadForUser:
+            action:
+              access: write
+              status: 204
+              steps:
+                - run: forSignedInUser
+                - "update(entity=item, set=object('_readBy', merge(coalesce(item._readBy, object()), object(body.user.id, coalesce(body.lastMessageReadDateTime, '0001-01-01T00:00:00Z')))))"
+          hideForUser:
+            action:
+              access: write
+              status: 204
+              steps:
+                - run: forSignedInUser
+                - "update(entity=item, set=object('_hiddenFor', distinct(append(coalesce(item._hiddenFor, array()), body.user.id))))"
+          unhideForUser:
+            action:
+              access: write
+              status: 204
+              steps:
+                - run: forSignedInUser
+                - "update(entity=item, set=object('_hiddenFor', filter(coalesce(item._hiddenFor, array()), 'x ne body.user.id')))"
+
+      users:
+        children:
+          joinedTeams:
+            permissions: teams
+            function:
+              returns: team
+              # user-list-joinedteams: @odata.context $metadata#teams.
+              context: teams
+              steps: "return(filter(query('/teams'), 'contains(coalesce(get(concat(''/groups/'', x.id))._members, array()), owner.id) or contains(coalesce(get(concat(''/groups/'', x.id))._owners, array()), owner.id)'))"
+          chats:
+            permissions: chats
+            function:
+              returns: chat
+              # chat-list (GET /me/chats): @odata.context $metadata#chats.
+              context: chats
+              steps: "return(filter(query('/chats'), 'contains(x._memberIds, owner.id)'))"
+          presence:
+            singleton: presence
+            permissions: presence
+            # Presence API (v1.0): an app session sets presence unless the user chose a preferred presence, which
+            # wins until cleared. Without sessions the persona shows its implicit Teams client presence (Available).
+            children:
+              setPresence:
+                action:
+                  access: write
+                  status: 200
+                  steps:
+                    - validate: "body.sessionId ne null and body.availability ne null and body.activity ne null"
+                      status: 400
+                      code: BadRequest
+                      message: "sessionId, availability and activity are required."
+                    - "update(entity=item, set=object('_session', object('sessionId', body.sessionId, 'availability', body.availability, 'activity', body.activity), 'availability', iif(item._preferred eq null, body.availability, item.availability), 'activity', iif(item._preferred eq null, body.activity, item.activity)))"
+              clearPresence:
+                action:
+                  access: write
+                  status: 200
+                  steps: "update(entity=item, set=object('_session', null, 'availability', coalesce(item._preferred.availability, 'Available'), 'activity', coalesce(item._preferred.activity, 'Available')))"
+              setUserPreferredPresence:
+                action:
+                  access: write
+                  status: 200
+                  steps:
+                    - validate: "body.availability ne null and body.activity ne null"
+                      status: 400
+                      code: BadRequest
+                      message: "availability and activity are required."
+                    - "update(entity=item, set=object('_preferred', object('availability', body.availability, 'activity', body.activity, 'expirationDuration', body.expirationDuration), 'availability', body.availability, 'activity', body.activity))"
+              clearUserPreferredPresence:
+                action:
+                  access: write
+                  status: 200
+                  steps: "update(entity=item, set=object('_preferred', null, 'availability', coalesce(item._session.availability, 'Available'), 'activity', coalesce(item._session.activity, 'Available')))"
+              setStatusMessage:
+                action:
+                  access: write
+                  status: 200
+                  steps: "update(entity=item, set=object('statusMessage', merge(body.statusMessage, object('publishedDateTime', now('ms')))))"
+          # userTeamwork: the user's Teams settings plus apps installed in personal scope. Installing an app that has
+          # a bot creates the user's 1:1 chat with the bot (GET .../installedApps/{id}/chat).
+          teamwork:
+            singleton: userTeamwork
+            permissions: teamsAppInstallations
+            children:
+              installedApps:
+                collection: teamsAppInstallation
+                permissions: teamsAppInstallations
+                hooks:
+                  beforeCreate:
+                    - validate: "count(filter(query(concat('/users/', owner.id, '/teamwork/installedApps')), 'x._appId eq item._appId')) eq 0"
+                      status: 409
+                      code: Conflict
+                      message: "The app is already installed for this user."
+                    - "set(_scope='personal', _scopeId=owner.id, _chatId=iif(item._botId ne null, concat('19:', owner.id, '_', item._botId, '@unq.gbl.spaces'), null))"
+                  afterCreate:
+                    - "create(in='/chats', value=object('id', item._chatId, 'chatType', 'oneOnOne', 'members', array(object('userId', owner.id)), '_botAppId', item._botId), when=item._chatId ne null and lookup('/chats', 'id', item._chatId) eq null)"
+                children:
+                  chat:
+                    function:
+                      steps:
+                        - validate: "item._chatId ne null"
+                          status: 404
+                          code: NotFound
+                          message: "The app has no bot, so there is no chat with it."
+                        - "return(lookup('/chats', 'id', item._chatId))"
+          setPresence:
+            permissions: presence
+            action:
+              access: write
+              status: 200
+              steps: "update(at=concat('/users/', owner.id, '/presence'), set=object('availability', body.availability, 'activity', body.activity)) | return(get(concat('/users/', owner.id, '/presence')))"
+
+      communications:
+        children:
+          getPresencesByUserId:
+            permissions: presence
+            action:
+              status: 200
+              steps: "return(mapitems(body.ids, 'get(concat(''/users/'', x, ''/presence''))'))"
+
+      appCatalogs:
+        children:
+          teamsApps:
+            collection: teamsApp
+            permissions: appCatalog
+            orderBy: displayName
+            children:
+              appDefinitions:
+                collection: teamsAppDefinition

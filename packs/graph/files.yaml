@@ -1,0 +1,631 @@
+# Microsoft Graph: OneDrive / document libraries (drives, driveItems, children, content, path addressing,
+# search, sharing links and invitations, copy, delta, upload sessions). Folder trees, sharing, the recycle bin
+# (soft delete) and resumable uploads are DSL business logic.
+permissions:
+  files:
+    deny: { code: accessDenied, message: Access denied }
+    read:
+      self: [Files.Read, Files.ReadWrite, Files.Read.All, Files.ReadWrite.All, Sites.Read.All, Sites.ReadWrite.All]
+      other: [Files.Read.All, Files.ReadWrite.All, Sites.Read.All, Sites.ReadWrite.All]
+      app: [Files.Read.All, Files.ReadWrite.All, Sites.Read.All, Sites.ReadWrite.All]
+    write:
+      self: [Files.ReadWrite, Files.ReadWrite.All, Sites.ReadWrite.All]
+      other: [Files.ReadWrite.All, Sites.ReadWrite.All]
+      app: [Files.ReadWrite.All, Sites.ReadWrite.All]
+  followedSites:
+    deny: { code: accessDenied, message: Access denied }
+    read:
+      self: [Sites.Read.All, Sites.ReadWrite.All, Sites.Manage.All, Sites.FullControl.All]
+      other: [Sites.Read.All, Sites.ReadWrite.All, Sites.Manage.All, Sites.FullControl.All]
+      app: [Sites.Read.All, Sites.ReadWrite.All, Sites.Manage.All, Sites.FullControl.All]
+    write:
+      self: [Sites.ReadWrite.All, Sites.Manage.All, Sites.FullControl.All]
+      other: [Sites.ReadWrite.All, Sites.Manage.All, Sites.FullControl.All]
+      app: [Sites.ReadWrite.All, Sites.Manage.All, Sites.FullControl.All]
+
+types:
+  drive:
+    odataType: '#microsoft.graph.drive'
+    open: true
+    properties:
+      id: string readOnly
+      name: string
+      driveType: string readOnly
+      owner: object readOnly
+      quota: object readOnly
+      webUrl: string readOnly
+      createdDateTime: datetime readOnly
+    defaults:
+      createdDateTime: ${now()}
+
+  driveItem:
+    odataType: '#microsoft.graph.driveItem'
+    idFormat: drive
+    open: true
+    properties:
+      id: string readOnly
+      name: { type: string, required: true }
+      size: integer readOnly
+      file: object
+      folder: object
+      root: object readOnly
+      parentReference: object
+      webUrl: string readOnly
+      eTag: string readOnly
+      cTag: string readOnly
+      description: string
+      createdDateTime: datetime readOnly
+      lastModifiedDateTime: datetime readOnly
+      createdBy: object readOnly
+      lastModifiedBy: object readOnly
+      shared: object readOnly
+      deleted: object readOnly
+      '@microsoft.graph.downloadUrl': { type: string, computed: "iif(item.file ne null and item.deleted eq null, concat('https://contoso.sharepoint.com/_layouts/15/download.aspx?UniqueId=', item.id), null)" }
+      '@microsoft.graph.conflictBehavior': string
+    defaults:
+      size: "${length(coalesce(input._content, ''))}"
+      createdDateTime: ${now()}
+      lastModifiedDateTime: ${now()}
+      # Seeded/system-created items in a user's OneDrive are authored by the drive owner.
+      createdBy: "${object('user', iif(caller.isSystem eq true and owner.userPrincipalName ne null, object('id', owner.id, 'displayName', owner.displayName), object('id', caller.oid, 'displayName', coalesce(caller.name, owner.displayName))))}"
+      lastModifiedBy: "${object('user', iif(caller.isSystem eq true and owner.userPrincipalName ne null, object('id', owner.id, 'displayName', owner.displayName), object('id', caller.oid, 'displayName', coalesce(caller.name, owner.displayName))))}"
+    hooks:
+      beforeCreate:
+        - validate: "not(matches(input.name, '[\"*:<>?/\\\\\\\\|]'))"
+          status: 400
+          code: invalidRequest
+          message: "The provided name contains invalid characters."
+        - "let(siblings=filter(query(coalesce(item._itemsPath, '/none')), 'x.parentReference.id eq item.parentReference.id and tolower(x.name) eq tolower(item.name) and x.id ne item.id and x.deleted eq null'))"
+        - if: "count(siblings) gt 0"
+          then:
+            - "let(behavior=coalesce(input.@microsoft.graph.conflictBehavior, 'fail'))"
+            - validate: "behavior ne 'fail'"
+              status: 409
+              code: nameAlreadyExists
+              message: "The specified item name already exists."
+            # rename: "report.txt" → "report 1.txt" (OneDrive keeps the extension).
+            - "let(nameParts=split(item.name, '.'))"
+            - "set(name=iif(item.file ne null and count(nameParts) gt 1, concat(join(take(nameParts, count(nameParts) sub 1), '.'), ' 1.', last(nameParts)), concat(item.name, ' 1')), when=behavior eq 'rename')"
+            - "update(entity=first(siblings), set=object('_purge', true), when=behavior eq 'replace')"
+            - "delete(entity=first(siblings), when=behavior eq 'replace')"
+        - "unset(@microsoft.graph.conflictBehavior)"
+        # eTag changes on every change, cTag on content changes: "{uid},version".
+        - "set(_uid=newid('guid'), _version=1)"
+        - "set(eTag=concat('\"{', item._uid, '},1\"'), cTag=concat('\"c:{', item._uid, '},1\"'))"
+        - "set(folder=object('childCount', coalesce(item.folder.childCount, 0)), when=item.folder ne null)"
+        - "set(_pathKey=concat(coalesce(item._parentPathKey, ''), '/', item.name), when=item.root eq null)"
+        - "set(_pathKey='', when=item.root ne null)"
+        - "set(webUrl=concat(coalesce(item._driveWebUrl, 'https://contoso.sharepoint.com/Shared%20Documents'), replace(item._pathKey, ' ', '%20')), when=item.root eq null)"
+        - "unset(_parentPathKey)"
+        - "set(_extension=tolower(last(split(item.name, '.'))), when=item.file ne null)"
+      afterCreate: "update(entity=parent, set=object('folder', object('childCount', coalesce(parent.folder.childCount, 0) add 1)), when=parent ne null and parent.folder ne null)"
+      beforeUpdate:
+        - "let(actor=iif(caller.oid ne null, get(concat('/users/', coalesce(caller.oid, 'none'))), null))"
+        - "set(lastModifiedDateTime=now(), lastModifiedBy=object('user', object('id', caller.oid, 'displayName', coalesce(caller.name, actor.displayName))), when=caller.isSystem ne true or caller.oid ne null)"
+        - "set(size=length(changes._content), when=changes._content ne null)"
+        - "set(_version=coalesce(item._version, 1) add 1)"
+        - "set(eTag=concat('\"{', coalesce(item._uid, item.id), '},', item._version, '\"'))"
+        - "set(cTag=concat('\"c:{', coalesce(item._uid, item.id), '},', item._version, '\"'), when=changes._content ne null)"
+        # Rename/move: validate the destination, then recompute this item's path and every descendant's path/webUrl.
+        - if: "item.root eq null and ((changes.name ne null and changes.name ne item.name) or (changes.parentReference.id ne null and changes.parentReference.id ne item.parentReference.id))"
+          then:
+            - validate: "changes.name eq null or not(matches(changes.name, '[\"*:<>?/\\\\\\\\|]'))"
+              status: 400
+              code: invalidRequest
+              message: "The provided name contains invalid characters."
+            - "let(newParentId=coalesce(changes.parentReference.id, item.parentReference.id))"
+            - "let(newParent=first(filter(query(item._itemsPath), 'x.id eq newParentId and x.deleted eq null')))"
+            - validate: "newParent ne null and (newParent.folder ne null or newParent.root ne null)"
+              status: 400
+              code: invalidRequest
+              message: "The destination folder does not exist."
+            - validate: "not(startswith(concat(newParent._pathKey, '/'), concat(item._pathKey, '/')))"
+              status: 400
+              code: invalidRequest
+              message: "An item can't be moved into itself or one of its descendants."
+            - "let(newName=coalesce(changes.name, item.name))"
+            - validate: "count(filter(query(item._itemsPath), 'x.parentReference.id eq newParentId and tolower(x.name) eq tolower(newName) and x.id ne item.id and x.deleted eq null')) eq 0"
+              status: 409
+              code: nameAlreadyExists
+              message: "The specified item name already exists."
+            - "let(oldKey=item._pathKey, newKey=concat(coalesce(newParent._pathKey, ''), '/', newName))"
+            - "set(_pathKey=newKey)"
+            - foreach: "filter(query(item._itemsPath), 'startswith(x._pathKey, concat(oldKey, ''/''))')"
+              as: d
+              do:
+                - "let(dKey=concat(newKey, substring(d._pathKey, length(oldKey))))"
+                - "update(entity=d, set=object('_pathKey', dKey, 'webUrl', concat(coalesce(d._driveWebUrl, ''), replace(dKey, ' ', '%20')), 'parentReference', object('path', concat('/drive/root:', substring(dKey, 0, length(dKey) sub length(d.name) sub 1)))))"
+            - if: "newParentId ne item.parentReference.id"
+              then:
+                - "let(oldParent=first(filter(query(item._itemsPath), 'x.id eq item.parentReference.id')))"
+                - "update(entity=oldParent, set=object('folder', object('childCount', max(coalesce(oldParent.folder.childCount, 1) sub 1, 0))), when=oldParent ne null and oldParent.folder ne null)"
+                - "update(entity=newParent, set=object('folder', object('childCount', coalesce(newParent.folder.childCount, 0) add 1)), when=newParent.folder ne null)"
+      # A client PATCH replaces top-level properties: rebuild the full parentReference and webUrl after a move/rename.
+      afterUpdate:
+        - if: "item.root eq null and (changes.name ne null or changes.parentReference ne null)"
+          then:
+            - "let(newParent=first(filter(query(item._itemsPath), 'x.id eq item.parentReference.id')))"
+            - "update(entity=item, merge=false, set=object('webUrl', concat(coalesce(item._driveWebUrl, ''), replace(item._pathKey, ' ', '%20')), 'parentReference', object('id', newParent.id, 'driveId', newParent.parentReference.driveId, 'driveType', newParent.parentReference.driveType, 'path', concat('/drive/root:', newParent._pathKey))), when=newParent ne null)"
+      # DELETE moves the item (and its subtree) to the recycle bin: it disappears from every listing and lookup, and
+      # delta reports it with the `deleted` facet. permanentDelete / conflict `replace` purge (`_purge`) for real.
+      beforeDelete:
+        - if: "item._purge eq true"
+          then:
+            - foreach: "filter(query(item._itemsPath), 'x.parentReference.id eq item.id')"
+              as: child
+              do: "update(entity=child, set=object('_purge', true)) | delete(entity=child)"
+          else:
+            - "let(stamp=now())"
+            - foreach: "filter(query(item._itemsPath), 'startswith(x._pathKey, concat(item._pathKey, ''/'')) and x.deleted eq null')"
+              as: d
+              do: "update(entity=d, set=object('deleted', object('state', 'deleted'), '_deletedDateTime', stamp))"
+            - "update(entity=item, set=object('deleted', object('state', 'deleted'), '_deletedDateTime', stamp, '_deletedBy', caller.oid, '_version', coalesce(item._version, 1) add 1))"
+            - "let(oldParent=first(filter(query(item._itemsPath), 'x.id eq item.parentReference.id')))"
+            - "update(entity=oldParent, set=object('folder', object('childCount', max(coalesce(oldParent.folder.childCount, 1) sub 1, 0))), when=oldParent ne null and oldParent.folder ne null)"
+            - "respond(status=204)"
+
+  permission:
+    odataType: '#microsoft.graph.permission'
+    open: true
+    properties:
+      id: string readOnly
+      roles: array
+      link: object
+      grantedToV2: object
+      grantedToIdentitiesV2: array
+      invitation: object
+      shareId: string readOnly
+      expirationDateTime: datetime
+      hasPassword: boolean
+
+  thumbnailSet:
+    odataType: '#microsoft.graph.thumbnailSet'
+    open: true
+
+  # Resumable upload (createUploadSession): the session's uploadUrl takes byte ranges (Content-Range) without a token.
+  uploadSession:
+    odataType: '#microsoft.graph.uploadSession'
+    open: true
+    properties:
+      id: string readOnly
+      uploadUrl: string readOnly
+      expirationDateTime: datetime readOnly
+      nextExpectedRanges: array readOnly
+
+  # The monitor of a long-running action (driveItem copy): what the Location URL of the 202 answers.
+  copyMonitor:
+    open: true
+    key: id
+
+programs:
+  # GET {monitor URL} (learn.microsoft.com/graph/long-running-actions-overview): 202 Accepted with the progress of
+  # the action. The simulator copies at once, so a monitor always reports the finished copy and its new item.
+  copyMonitorStatus:
+    - "let(monitor=get(concat('/monitor/', last(split(request.path, '/')))))"
+    - validate: "monitor ne null"
+      status: 404
+      code: itemNotFound
+      message: "The operation was not found."
+    - respond:
+        status: 202
+        body:
+          percentageComplete: 100.0
+          resourceId: "${monitor.resourceId}"
+          status: completed
+
+  # `anchor` (a driveItem) + `params.path` → `target` (the item at that path below the anchor, or null).
+  resolvePath:
+    - "let(targetKey=concat(item._pathKey, replace(params.path, '%20', ' ')))"
+    - "let(target=first(filter(query(item._itemsPath), 'tolower(x._pathKey) eq tolower(targetKey) and x.deleted eq null')))"
+  requirePath:
+    - run: resolvePath
+    - validate: "target ne null"
+      status: 404
+      code: itemNotFound
+      message: "The resource could not be found."
+
+  # Guard of user/group/site drives: items in the recycle bin are gone (404, except restore/permanentDelete), and a
+  # delegated caller reaches someone else's OneDrive only through items shared with them (invite) or their subtree.
+  driveAccess:
+    - validate: "route.items eq null or route.items.deleted eq null or endswith(request.path, '/restore') or endswith(request.path, '/permanentDelete')"
+      status: 404
+      code: itemNotFound
+      message: "The resource could not be found."
+    - if: "route.users ne null and caller.isAppOnly ne true and caller.isSystem ne true and route.users.id ne caller.oid"
+      then:
+        # Reads need a share (any role); writes need a share with the `write` role (on the item or an ancestor).
+        - "let(target=route.items, driveOwner=route.users.id, grantField=iif(request.method eq 'GET', '_sharedWith', '_sharedWriters'))"
+        - validate: "target ne null and count(filter(query(concat('/users/', driveOwner, '/drive/items')), 'x.deleted eq null and contains(coalesce(prop(x, grantField), array()), caller.oid) and (x.id eq target.id or startswith(target._pathKey, concat(x._pathKey, ''/'')))')) gt 0"
+          status: 403
+          code: accessDenied
+          message: "Access denied"
+
+  # Files in drives the caller can see: own drive, group/site drives, and items shared with the caller (not deleted).
+  visibleFiles:
+    - "let(personal=filter(query(concat('/users/', caller.oid, '/drive/items')), 'x.deleted eq null'))"
+    - "let(groupFiles=filter(flatten(mapitems(filter(query('/groups'), 'contains(x._members, caller.oid) and contains(x.groupTypes, ''Unified'')'), 'query(concat(''/groups/'', x.id, ''/drive/items''))')), 'x.deleted eq null'))"
+    - "let(siteFiles=filter(flatten(mapitems(query('/sites'), 'query(concat(''/sites/'', x.id, ''/drive/items''))')), 'x.deleted eq null'))"
+    - "let(shared=flatten(mapitems(filter(query('/users'), 'x.id ne caller.oid'), 'filter(query(concat(''/users/'', x.id, ''/drive/items'')), ''contains(y._sharedWith, caller.oid) and y.deleted eq null'', ''y'')')))"
+    - "let(files=filter(flatten(personal, groupFiles, siteFiles, shared), 'x.root eq null'))"
+
+  # Creates the upload session for `folder` + `fileName` (behavior: conflict behavior) and returns its uploadUrl.
+  startUploadSession:
+    - "let(drivePath=replace(item._itemsPath, '/drive/items', '/drive'))"
+    - "let(existing=first(filter(query(item._itemsPath), 'x.parentReference.id eq folder.id and tolower(x.name) eq tolower(fileName) and x.deleted eq null')))"
+    - validate: "existing eq null or behavior ne 'fail'"
+      status: 409
+      code: nameAlreadyExists
+      message: "The specified item name already exists."
+    - "let(expires=addhours(now(), 24))"
+    - "create(in=concat(drivePath, '/uploadSessions'), value=object('expirationDateTime', expires, 'nextExpectedRanges', array('0-'), '_folderId', folder.id, '_name', fileName, '_itemsPath', item._itemsPath, '_behavior', behavior, '_buffer', '', '_mimeType', coalesce(mimeType, 'application/octet-stream'), '_by', object('user', object('id', caller.oid, 'displayName', caller.name))), as='session')"
+    - "let(uploadUrl=concat('https://graph.microsoft.com/v1.0', drivePath, '/uploadSessions/', session.id, '/upload'))"
+    - "update(entity=session, set=object('uploadUrl', uploadUrl))"
+    - "return(object('@odata.context', 'https://graph.microsoft.com/v1.0/$metadata#microsoft.graph.uploadSession', 'uploadUrl', uploadUrl, 'expirationDateTime', expires, 'nextExpectedRanges', array('0-')))"
+
+services:
+  graph:
+    resources:
+      users:
+        children:
+          drive:
+            singleton: drive
+            permissions: files
+            use: driveLevel
+            children:
+              items:
+                collection: driveItem
+                keys: [id, _wellKnown]
+                use: driveItemTree
+              root:
+                alias: items/root
+              special:
+                function:
+                  steps: "return(filter(query(concat('/users/', owner.id, '/drive/items')), 'x.specialFolder ne null and x.deleted eq null'))"
+              recent:
+                function:
+                  returns: driveItem
+                  steps: "return(take(sortby(filter(query(concat('/users/', owner.id, '/drive/items')), 'x.file ne null and x.deleted eq null'), 'lastModifiedDateTime', 'desc'), 25))"
+              sharedWithMe:
+                function:
+                  steps: "run(visibleFiles) | return(mapitems(shared, 'merge(object(''id'', x.id, ''name'', x.name, ''size'', x.size, ''webUrl'', x.webUrl, ''remoteItem'', merge(object(''id'', x.id, ''name'', x.name, ''size'', x.size, ''webUrl'', x.webUrl, ''parentReference'', x.parentReference, ''shared'', x.shared, ''createdBy'', x.createdBy), iif(x.file ne null, object(''file'', x.file), object(''folder'', x.folder)))), iif(x.file ne null, object(''file'', x.file), object(''folder'', x.folder)))'))"
+              search:
+                function:
+                  returns: driveItem
+                  steps: "return(rank(filter(query(concat('/users/', owner.id, '/drive/items')), 'x.root eq null and x.deleted eq null'), coalesce(params.q, ''), array('name^3', 'description', '_content'), 200))"
+          drives:
+            function:
+              steps: "return(array(get(concat('/users/', owner.id, '/drive'))))"
+          # GET /users/{id}/followedSites; POST .../followedSites/add|remove { value: [{ id }] }.
+          followedSites:
+            alias: "${iif(request.method eq 'POST', 'followedSitesActions', 'followedSitesList')}"
+          followedSitesList:
+            contextName: followedSites
+            permissions: followedSites
+            function:
+              steps: "return(filter(query('/sites'), 'contains(coalesce(x._followers, array()), owner.id)'))"
+          followedSitesActions:
+            contextName: followedSites
+            permissions: followedSites
+            children:
+              add:
+                action:
+                  access: write
+                  status: 200
+                  steps:
+                    - validate: "count(coalesce(body.value, array())) gt 0"
+                      status: 400
+                      code: invalidRequest
+                      message: "The request body must contain a non-empty 'value' collection of sites."
+                    - "let(added=array())"
+                    - foreach: "body.value"
+                      as: s
+                      do:
+                        - "let(site=get(concat('/sites/', s.id)))"
+                        - validate: "site ne null"
+                          status: 404
+                          code: itemNotFound
+                          message: "${concat('Site ', s.id, ' was not found.')}"
+                        - "update(entity=site, set=object('_followers', distinct(append(coalesce(site._followers, array()), owner.id))))"
+                        - "assign(added=append(added, get(concat('/sites/', s.id))))"
+                    - "return(added)"
+              remove:
+                action:
+                  access: write
+                  status: 204
+                  steps:
+                    - foreach: "coalesce(body.value, array())"
+                      as: s
+                      do:
+                        - "let(site=get(concat('/sites/', s.id)))"
+                        - "update(entity=site, set=object('_followers', filter(coalesce(site._followers, array()), 'x ne owner.id')), when=site ne null)"
+
+      groups:
+        children:
+          drive:
+            use: driveLevel
+
+  # The monitor URL of a long-running action lives on the tenant's SharePoint host. It is pre-authenticated:
+  # "the monitor URL doesn't require authentication" — no token is asked for and a token sent along is ignored.
+  sharepoint:
+    hosts: [contoso.sharepoint.com]
+    basePath: _api/v2.0
+    anonymous: true
+    annotations: false
+    resources:
+      monitor:
+        collection: copyMonitor
+        keys: [id]
+        deny: [POST, PUT, PATCH, DELETE]
+        notFound: { code: itemNotFound, message: "The operation was not found." }
+        guard: "run(copyMonitorStatus)"
+
+# The driveItem tree (children/content/path addressing/sharing) is shared by user, group and site drives
+# via `use: driveItemTree` (on the drive's `items` collection) and `use: driveLevel` (on the drive singleton).
+fragments:
+  driveLevel:
+    guard: "run(driveAccess)"
+    children:
+      uploadSessions:
+        collection: uploadSession
+        deny: [POST, PATCH]
+        children:
+          # The uploadUrl: PUT a byte range, GET the session status, DELETE to cancel. The URL is pre-authenticated
+          # (`anonymous: true`): it is served without a token; every other Graph path answers 401 without one.
+          upload:
+            alias: "${iif(request.method eq 'PUT', 'uploadRange', iif(request.method eq 'DELETE', 'cancelUpload', 'uploadStatus'))}"
+          uploadStatus:
+            contextName: upload
+            anonymous: true
+            function:
+              steps: "return(object('expirationDateTime', item.expirationDateTime, 'nextExpectedRanges', item.nextExpectedRanges))"
+          cancelUpload:
+            contextName: upload
+            anonymous: true
+            action:
+              method: DELETE
+              status: 204
+              steps: "delete(entity=item)"
+          uploadRange:
+            contextName: upload
+            anonymous: true
+            action:
+              method: PUT
+              status: 202
+              steps:
+                - validate: "header('Content-Range') ne null"
+                  status: 400
+                  code: invalidRequest
+                  message: "The Content-Range header is required (bytes {start}-{end}/{total})."
+                - "let(range=trim(replace(header('Content-Range'), 'bytes', '')))"
+                - "let(span=first(split(range, '/')), total=int(last(split(range, '/'))))"
+                - "let(start=int(first(split(span, '-'))), end=int(last(split(span, '-'))), chunk=coalesce(rawBody, ''))"
+                - validate: "start eq length(item._buffer)"
+                  status: 416
+                  code: invalidRange
+                  message: "${concat('The uploaded fragment does not start at the next expected byte (', length(item._buffer), '-).')}"
+                - validate: "end sub start add 1 eq length(chunk) and end lt total"
+                  status: 400
+                  code: invalidRequest
+                  message: "The Content-Range header does not match the number of bytes in the request body."
+                - "let(buffer=concat(item._buffer, chunk))"
+                - if: "end add 1 lt total"
+                  then:
+                    - "let(next=array(concat(end add 1, '-')))"
+                    - "update(entity=item, set=object('_buffer', buffer, 'nextExpectedRanges', next), merge=false)"
+                    - "respond(status=202, body=object('expirationDateTime', item.expirationDateTime, 'nextExpectedRanges', next))"
+                # Last fragment: commit the file (create, or replace an existing one), then end the session.
+                - "let(existing=first(filter(query(item._itemsPath), 'x.parentReference.id eq item._folderId and tolower(x.name) eq tolower(item._name) and x.deleted eq null')))"
+                - "let(session=item)"
+                - if: "existing ne null and item._behavior eq 'replace'"
+                  then:
+                    - "update(entity=existing, set=object('_content', buffer), hooks=true)"
+                    # The bytes arrive without a token: the change is attributed to whoever created the session.
+                    - "update(entity=existing, set=object('lastModifiedBy', session._by), when=session._by.user.id ne null)"
+                    - "delete(entity=session)"
+                    - "respond(status=200, body=get(concat(session._itemsPath, '/', existing.id)))"
+                - "create(in=concat(item._itemsPath, '/', item._folderId, '/children'), value=object('name', item._name, 'file', object('mimeType', item._mimeType), '_content', buffer, '@microsoft.graph.conflictBehavior', item._behavior), as='created')"
+                - "update(entity=created, set=object('createdBy', session._by, 'lastModifiedBy', session._by), when=session._by.user.id ne null)"
+                - "delete(entity=session)"
+                - "respond(status=201, body=get(concat(session._itemsPath, '/', created.id)))"
+
+  driveItemTree:
+    listWhere: "item.deleted eq null"
+    children:
+      children:
+        view:
+          type: driveItem
+          source: ../../items
+          where: item.parentReference.id eq parent.id and item.deleted eq null
+          defaults:
+            parentReference: "${object('id', parent.id, 'driveId', parent.parentReference.driveId, 'driveType', parent.parentReference.driveType, 'path', concat('/drive/root:', parent._pathKey))}"
+            _itemsPath: ${parent._itemsPath}
+            _parentPathKey: ${parent._pathKey}
+            _driveWebUrl: ${parent._driveWebUrl}
+      content:
+        media: { property: _content, contentTypeProperty: file.mimeType }
+      getItemByPath:
+        function:
+          returns: driveItem
+          steps: "run(requirePath) | return(target)"
+      getChildrenByPath:
+        function:
+          returns: driveItem
+          steps: "run(requirePath) | return(filter(query(item._itemsPath), 'x.parentReference.id eq target.id and x.deleted eq null'))"
+      getContentByPath:
+        function:
+          steps: "run(requirePath) | respond(status=200, body=coalesce(target._content, ''), contentType=coalesce(target.file.mimeType, 'application/octet-stream'))"
+      putContentByPath:
+        action:
+          method: PUT
+          access: write
+          status: 201
+          steps:
+            - "let(parts=split(substring(params.path, 1), '/'))"
+            - "let(fileName=last(parts), folderPath=iif(count(parts) gt 1, concat('/', join(take(parts, count(parts) sub 1), '/')), ''))"
+            - "let(folder=iif(folderPath eq '', item, first(filter(query(item._itemsPath), 'tolower(x._pathKey) eq tolower(concat(item._pathKey, folderPath)) and x.deleted eq null'))))"
+            - validate: "folder ne null"
+              status: 404
+              code: itemNotFound
+              message: "The parent folder does not exist."
+            # PUT defaults to replace; ?@microsoft.graph.conflictBehavior=fail|rename is honoured.
+            - "let(behavior=coalesce(prop(params, '@microsoft.graph.conflictBehavior'), 'replace'))"
+            - "let(existing=first(filter(query(item._itemsPath), 'x.parentReference.id eq folder.id and tolower(x.name) eq tolower(fileName) and x.deleted eq null')))"
+            - validate: "existing eq null or behavior ne 'fail'"
+              status: 409
+              code: nameAlreadyExists
+              message: "The specified item name already exists."
+            - if: "existing ne null and behavior eq 'replace'"
+              then: "update(entity=existing, set=object('_content', coalesce(rawBody, '')), hooks=true) | respond(status=200, body=get(concat(item._itemsPath, '/', existing.id)))"
+            - "create(in=concat(item._itemsPath, '/', folder.id, '/children'), value=object('name', fileName, 'file', object('mimeType', coalesce(contentType, 'application/octet-stream')), '_content', coalesce(rawBody, ''), '@microsoft.graph.conflictBehavior', behavior), as='created')"
+            - "respond(status=201, body=created)"
+      # POST /items/{parent-id}:/{name}:/createUploadSession and /root:/{path}:/createUploadSession
+      postCreateUploadSessionByPath:
+        action:
+          access: write
+          status: 200
+          steps:
+            - "let(parts=split(substring(params.path, 1), '/'))"
+            - "let(fileName=last(parts), folderPath=iif(count(parts) gt 1, concat('/', join(take(parts, count(parts) sub 1), '/')), ''))"
+            - "let(folder=iif(folderPath eq '', item, first(filter(query(item._itemsPath), 'tolower(x._pathKey) eq tolower(concat(item._pathKey, folderPath)) and x.deleted eq null'))))"
+            - validate: "folder ne null"
+              status: 404
+              code: itemNotFound
+              message: "The parent folder does not exist."
+            - "let(behavior=coalesce(prop(body.item, '@microsoft.graph.conflictBehavior'), 'replace'))"
+            # The committed file's MIME type follows its extension, as in OneDrive.
+            - "let(mimeType=prop(object('txt', 'text/plain', 'csv', 'text/csv', 'json', 'application/json', 'pdf', 'application/pdf', 'png', 'image/png', 'jpg', 'image/jpeg', 'docx', 'application/vnd.openxmlformats-officedocument.wordprocessingml.document', 'xlsx', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', 'pptx', 'application/vnd.openxmlformats-officedocument.presentationml.presentation'), tolower(last(split(fileName, '.')))))"
+            - run: startUploadSession
+      # POST /items/{item-id}/createUploadSession: replace the content of an existing file.
+      createUploadSession:
+        action:
+          access: write
+          status: 200
+          steps:
+            - validate: "item.file ne null"
+              status: 400
+              code: invalidRequest
+              message: "createUploadSession on an item id requires an existing file."
+            - "let(folder=first(filter(query(item._itemsPath), 'x.id eq item.parentReference.id')), fileName=item.name, behavior='replace', mimeType=item.file.mimeType)"
+            - run: startUploadSession
+      deleteItemByPath:
+        action:
+          method: DELETE
+          access: write
+          status: 204
+          steps: "run(requirePath) | delete(entity=target)"
+      patchItemByPath:
+        action:
+          method: PATCH
+          access: write
+          status: 200
+          steps: "run(requirePath) | update(entity=target, set=omit(body, 'id'), merge=false, hooks=true, as='updated') | return(updated)"
+      search:
+        function:
+          returns: driveItem
+          steps: "return(rank(filter(query(item._itemsPath), 'startswith(x._pathKey, concat(item._pathKey, ''/'')) and x.deleted eq null'), coalesce(params.q, ''), array('name^3', 'description', '_content'), 200))"
+      # GET .../root/delta: change tracking over the item's subtree (deltaLink rounds; deleted items carry `deleted`).
+      delta:
+        alias: deltaScope/delta
+      deltaScope:
+        contextName: delta
+        deny: [POST, PATCH, PUT, DELETE]
+        view:
+          type: driveItem
+          source: ../../items
+          where: "startswith(concat(item._pathKey, '/'), concat(parent._pathKey, '/'))"
+        delta: true
+      thumbnails:
+        function:
+          steps: "return(array(object('id', '0', 'small', object('height', 96, 'width', 96, 'url', concat(item.webUrl, '?thumb=small')), 'medium', object('height', 176, 'width', 176, 'url', concat(item.webUrl, '?thumb=medium')), 'large', object('height', 800, 'width', 800, 'url', concat(item.webUrl, '?thumb=large')))))"
+      permissions:
+        collection: permission
+        hooks:
+          # Removing a user grant revokes the share.
+          afterDelete: "update(entity=parent, set=object('_sharedWith', filter(coalesce(parent._sharedWith, array()), 'x ne item.grantedToV2.user.id'), '_sharedWriters', filter(coalesce(parent._sharedWriters, array()), 'x ne item.grantedToV2.user.id')), when=item.grantedToV2.user.id ne null)"
+      createLink:
+        action:
+          access: write
+          status: 201
+          steps:
+            - validate: "body.type eq 'view' or body.type eq 'edit' or body.type eq 'embed'"
+              status: 400
+              code: invalidRequest
+              message: "Invalid link type."
+            - "let(scope=coalesce(body.scope, 'organization'))"
+            # An existing link of the same type and scope is returned (200) instead of creating another one.
+            - "let(existingLink=first(filter(query(concat(item._itemsPath, '/', item.id, '/permissions')), 'x.link.type eq body.type and x.link.scope eq scope')))"
+            - "respond(status=200, body=existingLink, when=existingLink ne null)"
+            - "let(shareId=concat('u!', base64(concat(item.webUrl, '?share=', newid('short')))))"
+            - "create(in=concat(item._itemsPath, '/', item.id, '/permissions'), value=object('roles', array(iif(body.type eq 'edit', 'write', 'read')), 'shareId', shareId, 'hasPassword', body.password ne null, 'expirationDateTime', body.expirationDateTime, 'link', object('type', body.type, 'scope', scope, 'webUrl', concat('https://contoso.sharepoint.com/:', iif(item.folder ne null, 'f', 'w'), ':/g/', substring(hash(shareId), 0, 22)), 'preventsDownload', false)), as='perm')"
+            - "update(entity=item, set=object('shared', object('scope', scope)))"
+            - "respond(status=201, body=perm)"
+      invite:
+        action:
+          access: write
+          status: 200
+          steps:
+            - validate: "count(coalesce(body.recipients, array())) gt 0"
+              status: 400
+              code: invalidRequest
+              message: "At least one recipient is required."
+            - "let(granted=array())"
+            - foreach: "body.recipients"
+              as: r
+              do:
+                - "let(grantee=lookup('/users', 'mail', r.email))"
+                - "create(in=concat(item._itemsPath, '/', item.id, '/permissions'), value=object('roles', coalesce(body.roles, array('read')), 'grantedToV2', object('user', object('id', grantee.id, 'displayName', coalesce(grantee.displayName, r.email), 'email', r.email)), 'invitation', object('email', r.email, 'signInRequired', coalesce(body.requireSignIn, true))), as='perm')"
+                - "assign(granted=append(granted, perm))"
+                - "update(entity=item, set=object('_sharedWith', distinct(append(coalesce(item._sharedWith, array()), grantee.id)), '_sharedWriters', iif(contains(coalesce(body.roles, array('read')), 'write'), distinct(append(coalesce(item._sharedWriters, array()), grantee.id)), coalesce(item._sharedWriters, array())), 'shared', object('scope', 'users')), when=grantee ne null)"
+                - "create(in='/users/${grantee.id}/mailFolders/inbox/messages', value=object('subject', concat(caller.name, ' shared \"', item.name, '\" with you'), 'body', object('contentType', 'html', 'content', concat(coalesce(body.message, ''), '<p><a href=\"', item.webUrl, '\">', item.name, '</a></p>')), 'isDraft', false, 'isRead', false, 'from', object('emailAddress', object('name', caller.name, 'address', caller.upn)), 'toRecipients', array(object('emailAddress', object('address', r.email)))), when=grantee ne null and body.sendInvitation ne false)"
+            - "return(granted)"
+      # Copy is asynchronous in Graph: 202 Accepted + Location of a monitor URL. Folders are copied with their subtree.
+      copy:
+        action:
+          access: write
+          status: 202
+          steps:
+            - "let(destination=iif(body.parentReference.id ne null, first(filter(query(item._itemsPath), 'x.id eq body.parentReference.id and x.deleted eq null')), first(filter(query(item._itemsPath), 'x.id eq item.parentReference.id'))))"
+            - validate: "destination ne null"
+              status: 400
+              code: invalidRequest
+              message: "The destination folder does not exist."
+            - validate: "not(startswith(concat(destination._pathKey, '/'), concat(item._pathKey, '/')))"
+              status: 400
+              code: invalidRequest
+              message: "A folder can't be copied into itself."
+            - "create(in=concat(item._itemsPath, '/', destination.id, '/children'), value=merge(omit(item, 'id', 'parentReference', 'createdDateTime', 'lastModifiedDateTime', 'webUrl', 'eTag', 'cTag', 'shared', 'createdBy', 'lastModifiedBy', 'size'), object('name', coalesce(body.name, item.name), '_content', item._content, 'folder', iif(item.folder ne null, object('childCount', 0), null), '@microsoft.graph.conflictBehavior', 'rename')), as='copied')"
+            - "let(idMap=object(item.id, copied.id))"
+            - foreach: "sortby(filter(query(item._itemsPath), 'startswith(x._pathKey, concat(item._pathKey, ''/'')) and x.deleted eq null'), '_pathKey')"
+              as: d
+              do:
+                - "create(in=concat(item._itemsPath, '/', prop(idMap, d.parentReference.id), '/children'), value=merge(omit(d, 'id', 'parentReference', 'createdDateTime', 'lastModifiedDateTime', 'webUrl', 'eTag', 'cTag', 'shared', 'createdBy', 'lastModifiedBy', 'size'), object('_content', d._content, 'folder', iif(d.folder ne null, object('childCount', 0), null))), as='c')"
+                - "assign(idMap=merge(idMap, object(d.id, c.id)))"
+            - "create(in='sharepoint:/monitor', value=object('id', newid(), 'operation', 'ItemCopy', 'resourceId', copied.id), as='monitor')"
+            - "respond(status=202, headers=object('Location', concat('https://contoso.sharepoint.com/_api/v2.0/monitor/', monitor.id)))"
+      preview:
+        action:
+          access: read
+          status: 200
+          steps: "return(object('getUrl', concat(item.webUrl, '?web=1&action=embedview'), 'postParameters', null, 'postUrl', null))"
+      # Bypasses the recycle bin: the item and its subtree are gone for good.
+      permanentDelete:
+        action:
+          access: write
+          status: 204
+          steps: "update(entity=item, set=object('_purge', true)) | delete(entity=item)"
+      restore:
+        action:
+          access: write
+          status: 200
+          steps:
+            - validate: "item.deleted ne null"
+              status: 400
+              code: invalidRequest
+              message: "The item is not in the recycle bin."
+            - foreach: "filter(query(item._itemsPath), 'startswith(x._pathKey, concat(item._pathKey, ''/'')) and x._deletedDateTime eq item._deletedDateTime')"
+              as: d
+              do: "update(entity=d, set=object('deleted', null, '_deletedDateTime', null))"
+            - "update(entity=item, set=object('deleted', null, '_deletedDateTime', null, '_deletedBy', null), as='restored')"
+            - "let(oldParent=first(filter(query(item._itemsPath), 'x.id eq item.parentReference.id')))"
+            - "update(entity=oldParent, set=object('folder', object('childCount', coalesce(oldParent.folder.childCount, 0) add 1)), when=oldParent ne null and oldParent.folder ne null)"
+            - "return(restored)"

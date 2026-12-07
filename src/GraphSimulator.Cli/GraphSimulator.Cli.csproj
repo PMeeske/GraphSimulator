@@ -1,0 +1,21 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!--
+    Standalone host for the simulation engine (no Dev Proxy needed):
+      validate <manifest>                     load + validate the YAML model, list every error with its path
+      call <METHOD> <url> [json] [token=jwt]  run one request in-process and print the response
+      token <oid|upn> [scopes...]             mint an RS256 token from the simulated Entra ID
+      serve [port=5480] <manifest>          HTTP server: http://localhost:5480/{host}/{path}
+  -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net11.0</TargetFramework>
+    <RootNamespace>GraphSimulator.Cli</RootNamespace>
+    <AssemblyName>graphsim</AssemblyName>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\GraphSimulator.Core\GraphSimulator.Core.csproj" />
+  </ItemGroup>
+
+</Project>

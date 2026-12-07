@@ -1,0 +1,940 @@
+# Microsoft Graph: Microsoft Entra directory roles (learn.microsoft.com: rbacapplication-list-roledefinitions,
+# rbacapplication-list-roleassignments, rbacapplication-post-roleassignments, unifiedroleassignment-delete,
+# directoryrole-list, directoryrole-list-members, directoryrole-post-members, directoryrole-delete-member,
+# directoryroletemplate-list, user-list-memberof).
+#
+# The RBAC store /roleManagement/directory/roleAssignments (principalId, roleDefinitionId = template id for built-in
+# roles, directoryScopeId '/') is the single source of truth: legacy /directoryRoles membership, users' memberOf /
+# transitiveMemberOf (packs/graph/directory.yaml) and the Entra `wids` token claim are all derived from it.
+# A tenant-wide assignment activates the legacy directoryRole of its template (Entra behaviour); the Global
+# Administrator role is always activated because the seed assigns it.
+permissions:
+  # List/get roleDefinitions (directory provider): RoleManagement.Read.Directory is least privileged.
+  roleDefinitions:
+    read:
+      self: [RoleManagement.Read.Directory, Directory.Read.All, RoleManagement.ReadWrite.Directory, Directory.ReadWrite.All]
+      other: [RoleManagement.Read.Directory, Directory.Read.All, RoleManagement.ReadWrite.Directory, Directory.ReadWrite.All]
+      app: [RoleManagement.Read.Directory, Directory.Read.All, RoleManagement.ReadWrite.Directory, Directory.ReadWrite.All]
+    write:
+      self: [RoleManagement.ReadWrite.Directory]
+      other: [RoleManagement.ReadWrite.Directory]
+      app: [RoleManagement.ReadWrite.Directory]
+  # List/get roleAssignments: RoleManagement.Read.Directory, RoleManagement.Read.All, Directory.Read.All, ...;
+  # create/delete: RoleManagement.ReadWrite.Directory only (plus the Privileged Role Administrator role, see guard).
+  roleAssignments:
+    read:
+      self: [RoleManagement.Read.Directory, RoleManagement.Read.All, Directory.Read.All, RoleManagement.ReadWrite.Directory, Directory.ReadWrite.All]
+      other: [RoleManagement.Read.Directory, RoleManagement.Read.All, Directory.Read.All, RoleManagement.ReadWrite.Directory, Directory.ReadWrite.All]
+      app: [RoleManagement.Read.Directory, RoleManagement.Read.All, Directory.Read.All, RoleManagement.ReadWrite.Directory, Directory.ReadWrite.All]
+    write:
+      self: [RoleManagement.ReadWrite.Directory]
+      other: [RoleManagement.ReadWrite.Directory]
+      app: [RoleManagement.ReadWrite.Directory]
+  # Legacy directoryRoles / members / directoryRoleTemplates: RoleManagement.Read.Directory least privileged for reads;
+  # activating a role and adding/removing members need RoleManagement.ReadWrite.Directory.
+  directoryRoles:
+    read:
+      self: [RoleManagement.Read.Directory, RoleManagement.ReadWrite.Directory, Directory.Read.All, Directory.ReadWrite.All]
+      other: [RoleManagement.Read.Directory, RoleManagement.ReadWrite.Directory, Directory.Read.All, Directory.ReadWrite.All]
+      app: [RoleManagement.Read.Directory, RoleManagement.ReadWrite.Directory, Directory.Read.All, Directory.ReadWrite.All]
+    write:
+      self: [RoleManagement.ReadWrite.Directory]
+      other: [RoleManagement.ReadWrite.Directory]
+      app: [RoleManagement.ReadWrite.Directory]
+
+types:
+  # unifiedRoleDefinition (v1.0): closed, the documented property set.
+  unifiedRoleDefinition:
+    odataType: '#microsoft.graph.unifiedRoleDefinition'
+    open: false
+    properties:
+      id: string readOnly
+      description: string
+      displayName: { type: string, required: true }
+      isBuiltIn: boolean readOnly
+      isEnabled: boolean
+      resourceScopes: array
+      rolePermissions: array
+      templateId: string
+      version: string
+    defaults:
+      isBuiltIn: false
+      isEnabled: true
+      resourceScopes: ['/']
+      version: '1'
+      templateId: ${coalesce(input.templateId, input.id)}
+    hooks:
+      # Built-in role definitions are published as directory role templates as well (GET /directoryRoleTemplates).
+      afterCreate: "create(in='/directoryRoleTemplates', value=object('id', item.templateId, 'displayName', item.displayName, 'description', item.description), when=item.isBuiltIn eq true and lookup('/directoryRoleTemplates', 'id', item.templateId) eq null)"
+
+  # unifiedRoleAssignment (v1.0): closed, the documented property set; principal/roleDefinition expand on demand.
+  unifiedRoleAssignment:
+    odataType: '#microsoft.graph.unifiedRoleAssignment'
+    open: false
+    properties:
+      id: string readOnly
+      appScopeId: string
+      condition: string
+      directoryScopeId: string
+      principalId: { type: string, required: true }
+      roleDefinitionId: { type: string, required: true }
+    navigation:
+      principal: "iif(get(concat('/users/', item.principalId)) ne null, merge(object('@odata.type', '#microsoft.graph.user'), omit(get(concat('/users/', item.principalId)))), iif(get(concat('/groups/', item.principalId)) ne null, merge(object('@odata.type', '#microsoft.graph.group'), omit(get(concat('/groups/', item.principalId)))), iif(get(concat('/servicePrincipals/', item.principalId)) ne null, merge(object('@odata.type', '#microsoft.graph.servicePrincipal'), omit(get(concat('/servicePrincipals/', item.principalId)))), null)))"
+      roleDefinition: "omit(first(filter(query('/roleManagement/directory/roleDefinitions'), 'x.id eq item.roleDefinitionId or x.templateId eq item.roleDefinitionId')))"
+    hooks:
+      beforeCreate:
+        # Either directoryScopeId ('/' = tenant) or appScopeId is required.
+        - validate: "input.directoryScopeId ne null or input.appScopeId ne null"
+          status: 400
+          code: Request_BadRequest
+          message: "Must specify valid property scope of entity RoleAssignment."
+        # roleDefinitionId may be the definition id or the service-wide template id (rbacapplication-post-roleassignments).
+        - "let(assignedRole=first(filter(query('/roleManagement/directory/roleDefinitions'), 'x.id eq input.roleDefinitionId or x.templateId eq input.roleDefinitionId')))"
+        # Assign Microsoft Entra roles (Graph): a principal or role definition that doesn't exist is 404 Not Found.
+        - validate: "assignedRole ne null"
+          status: 404
+          code: Request_ResourceNotFound
+          message: "${concat('Resource ''', coalesce(input.roleDefinitionId, ''), ''' does not exist or one of its queried reference-property objects are not present.')}"
+        - "let(assignedUser=get(concat('/users/', coalesce(input.principalId, '-'))), assignedGroup=get(concat('/groups/', coalesce(input.principalId, '-'))), assignedApp=get(concat('/servicePrincipals/', coalesce(input.principalId, '-'))))"
+        - validate: "assignedUser ne null or assignedGroup ne null or assignedApp ne null"
+          status: 404
+          code: Request_ResourceNotFound
+          message: "${concat('Resource ''', coalesce(input.principalId, ''), ''' does not exist or one of its queried reference-property objects are not present.')}"
+        # Only role-assignable groups can hold Microsoft Entra roles.
+        - validate: "assignedUser ne null or assignedApp ne null or assignedGroup.isAssignableToRole eq true"
+          status: 400
+          code: Request_BadRequest
+          message: "Only groups with isAssignableToRole set to true can be assigned to Microsoft Entra roles."
+        - "let(assignedPrincipalId=coalesce(assignedUser.id, assignedGroup.id, assignedApp.id), assignedScope=coalesce(input.directoryScopeId, input.appScopeId))"
+        # One assignment per principal, role and scope.
+        - validate: "count(filter(query('/roleManagement/directory/roleAssignments'), 'x.principalId eq assignedPrincipalId and x.roleDefinitionId eq assignedRole.id and coalesce(x.directoryScopeId, x.appScopeId) eq assignedScope')) eq 0"
+          status: 409
+          code: Request_MultipleObjectsWithSameKeyValue
+          message: "A conflicting object with one or more of the specified property values is present in the directory."
+        # Ids look like Entra's (base64url + '-1') and are stable for a principal/role/scope.
+        - "set(id=concat(substring(replace(replace(replace(base64(hash('unifiedRoleAssignment', assignedRole.id, assignedPrincipalId, assignedScope)), '+', '-'), '/', '_'), '=', ''), 0, 43), '-1'), principalId=assignedPrincipalId, roleDefinitionId=assignedRole.id, _principalType=iif(assignedUser ne null, 'User', iif(assignedGroup ne null, 'Group', 'ServicePrincipal')))"
+      afterCreate:
+        # A tenant-wide assignment of a built-in role activates its legacy directoryRole (GET /directoryRoles lists
+        # activated roles only).
+        - "create(in='/directoryRoles', value=object('roleTemplateId', assignedRole.templateId), when=assignedRole.isBuiltIn eq true and item.directoryScopeId eq '/' and count(where('/directoryRoles', 'roleTemplateId', assignedRole.templateId)) eq 0)"
+
+  # directoryRole (legacy API): an activated role, addressed by id or roleTemplateId.
+  directoryRole:
+    base: directoryObject
+    odataType: '#microsoft.graph.directoryRole'
+    open: false
+    properties:
+      id: string readOnly
+      deletedDateTime: datetime readOnly
+      description: string readOnly
+      displayName: string readOnly
+      roleTemplateId: { type: string, required: true }
+    defaults:
+      deletedDateTime: null
+    hooks:
+      beforeCreate:
+        - "let(activatedTemplate=lookup('/directoryRoleTemplates', 'id', input.roleTemplateId))"
+        - validate: "activatedTemplate ne null"
+          status: 400
+          code: Request_BadRequest
+          message: "${concat('The role template ''', coalesce(input.roleTemplateId, ''), ''' does not exist.')}"
+        - validate: "count(where('/directoryRoles', 'roleTemplateId', input.roleTemplateId)) eq 0"
+          status: 409
+          code: Request_MultipleObjectsWithSameKeyValue
+          message: "A conflicting object with one or more of the specified property values is present in the directory."
+        # Activated roles get a tenant-specific object id (not the template id), stable per tenant. `_templateKey`
+        # makes the documented segment form /directoryRoles/roleTemplateId={id} resolve. (YAML form: `description`
+        # is a step modifier in pipe form.)
+        - set:
+            id: "${guid('directoryRole', tenant.id, activatedTemplate.id)}"
+            displayName: "${activatedTemplate.displayName}"
+            description: "${activatedTemplate.description}"
+            _templateKey: "${concat('roleTemplateId=', activatedTemplate.id)}"
+
+  # Members of a directory role are directoryObjects: users carry their @odata.type.
+  directoryRoleMemberUser:
+    base: user
+    annotate: true
+
+  directoryRoleTemplate:
+    base: directoryObject
+    odataType: '#microsoft.graph.directoryRoleTemplate'
+    open: false
+    properties:
+      id: string readOnly
+      deletedDateTime: datetime readOnly
+      description: string readOnly
+      displayName: string readOnly
+
+programs:
+  # Creating or deleting role assignments (and directoryRole activation/membership) needs the Privileged Role
+  # Administrator or Global Administrator role, held directly or through a role-assignable group, tenant-wide.
+  # Application callers act on their RoleManagement.ReadWrite.Directory permission alone.
+  requirePrivilegedRoleAdministrator:
+    - "let(adminPrincipals=append(select(filter(query('/groups'), 'contains(coalesce(x._members, array()), coalesce(caller.oid, ''-''))'), 'id'), coalesce(caller.oid, '-')))"
+    - "let(adminRoles=select(filter(query('/roleManagement/directory/roleAssignments'), 'contains(adminPrincipals, x.principalId) and coalesce(x.directoryScopeId, ''/'') eq ''/'''), 'roleDefinitionId'))"
+    - validate: "request.method eq 'GET' or caller.isAppOnly eq true or caller.isSystem eq true or contains(adminRoles, '62e90394-69f5-4237-9190-012177145e10') or contains(adminRoles, 'e8611ab8-c189-46e8-94e1-60213ab1f814')"
+      status: 403
+      code: Authorization_RequestDenied
+      message: "Insufficient privileges to complete the operation."
+
+  # Directory roles held by the user `roleHolder` (tenant-wide assignments; with roleTransitive also through the
+  # role-assignable groups the user is a member of) → heldRoles: #microsoft.graph.directoryRole objects. A caller
+  # without a permission that reads directory roles gets limited information (only @odata.type and id; Graph
+  # "Limited information returned for inaccessible member objects").
+  heldDirectoryRoles:
+    - "let(rolePrincipals=iif(roleTransitive eq true, append(select(filter(query('/groups'), 'contains(coalesce(x._members, array()), roleHolder)'), 'id'), roleHolder), array(roleHolder)))"
+    - "let(heldTemplates=select(filter(query('/roleManagement/directory/roleAssignments'), 'contains(rolePrincipals, x.principalId) and coalesce(x.directoryScopeId, ''/'') eq ''/'''), 'roleDefinitionId'))"
+    - "let(canReadRoles=caller.isSystem eq true or count(filter(array('RoleManagement.Read.Directory', 'RoleManagement.ReadWrite.Directory', 'RoleManagement.Read.All', 'Directory.Read.All', 'Directory.ReadWrite.All'), 'contains(coalesce(caller.scopes, array()), x) or contains(coalesce(caller.roles, array()), x)')) gt 0)"
+    - "let(heldRoles=mapitems(filter(query('/directoryRoles'), 'contains(heldTemplates, x.roleTemplateId)'), 'iif(canReadRoles, merge(object(''@odata.type'', ''#microsoft.graph.directoryRole''), x), object(''@odata.type'', ''#microsoft.graph.directoryRole'', ''id'', x.id, ''deletedDateTime'', null, ''description'', null, ''displayName'', null, ''roleTemplateId'', null))'))"
+
+  # DELETE /directoryRoles/{id | roleTemplateId=...}/members/{memberId}/$ref: the role named in the request path.
+  refRoleFromPath:
+    - "let(refRole=first(filter(query('/directoryRoles'), 'contains(request.path, x.id) or contains(request.path, x.roleTemplateId)')))"
+    - validate: "refRole ne null"
+      status: 404
+      code: Request_ResourceNotFound
+      message: "The directory role does not exist."
+
+services:
+  graph:
+    resources:
+      roleManagement:
+        children:
+          directory:
+            children:
+              # Built-in role definitions (seeded below). Custom role definitions are not simulated.
+              roleDefinitions:
+                collection: unifiedRoleDefinition
+                permissions: roleDefinitions
+                orderBy: displayName
+                deny: [POST, PUT, PATCH, DELETE]
+                notFound: { code: Request_ResourceNotFound, message: "Resource '{key}' does not exist or one of its queried reference-property objects are not present." }
+              roleAssignments:
+                collection: unifiedRoleAssignment
+                permissions: roleAssignments
+                # unifiedRoleAssignment has no update operation.
+                deny: [PUT, PATCH]
+                guard: "run(requirePrivilegedRoleAdministrator)"
+                notFound: { code: Request_ResourceNotFound, message: "Resource '{key}' does not exist or one of its queried reference-property objects are not present." }
+
+      directoryRoles:
+        collection: directoryRole
+        permissions: directoryRoles
+        # /directoryRoles/{id} and the documented segment form /directoryRoles/roleTemplateId={roleTemplateId}.
+        keys: [id, _templateKey]
+        orderBy: displayName
+        deny: [PUT, PATCH, DELETE]
+        guard: "run(requirePrivilegedRoleAdministrator)"
+        # /directoryRoles(roleTemplateId='{id}') reaches the collection with a roleTemplateId parameter (the OData
+        # handler does not know this alternate key): narrow the listing to that role.
+        listWhere: "params.roleTemplateId eq null or item.roleTemplateId eq params.roleTemplateId"
+        notFound: { code: Request_ResourceNotFound, message: "Resource '{key}' does not exist or one of its queried reference-property objects are not present." }
+        collectionChildren:
+          # /directoryRoles(roleTemplateId='{id}')/members arrives here as /directoryRoles/members?roleTemplateId={id}.
+          members:
+            function:
+              context: directoryObjects
+              steps:
+                - "let(keyedRole=first(where('/directoryRoles', 'roleTemplateId', coalesce(params.roleTemplateId, '-'))))"
+                - validate: "keyedRole ne null"
+                  status: 404
+                  code: Request_ResourceNotFound
+                  message: "${concat('Resource ''', coalesce(params.roleTemplateId, ''), ''' does not exist or one of its queried reference-property objects are not present.')}"
+                - "return(mapitems(filter(query('/users'), 'count(filter(query(''/roleManagement/directory/roleAssignments''), ''y.principalId eq x.id and y.roleDefinitionId eq keyedRole.roleTemplateId and coalesce(y.directoryScopeId, ''''/'''') eq ''''/'''''', ''y'')) gt 0'), 'merge(object(''@odata.type'', ''#microsoft.graph.user''), omit(x))'))"
+        children:
+          # Members: the users holding the role tenant-wide (a view over the role assignments).
+          members:
+            view:
+              type: directoryRoleMemberUser
+              source: ../../users
+              where: "count(filter(query('/roleManagement/directory/roleAssignments'), 'x.principalId eq item.id and x.roleDefinitionId eq parent.roleTemplateId and coalesce(x.directoryScopeId, ''/'') eq ''/''')) gt 0"
+            deny: [POST, PATCH, PUT, DELETE]
+            notFound: { code: Request_ResourceNotFound, message: "Resource '{key}' does not exist or one of its queried reference-property objects are not present." }
+            collectionChildren:
+              # POST /directoryRoles/{id}/members/$ref { "@odata.id": ".../directoryObjects/{id}" } → 204: a tenant-wide
+              # role assignment.
+              $ref:
+                action:
+                  access: write
+                  status: 204
+                  steps:
+                    - run: directoryReferenceId
+                    - validate: "get(concat('/users/', coalesce(refId, '-'))) ne null or get(concat('/servicePrincipals/', coalesce(refId, '-'))) ne null or get(concat('/groups/', coalesce(refId, '-'))) ne null"
+                      status: 404
+                      code: Request_ResourceNotFound
+                      message: "${concat('Resource ''', coalesce(refId, ''), ''' does not exist or one of its queried reference-property objects are not present.')}"
+                    - validate: "count(filter(query('/roleManagement/directory/roleAssignments'), 'x.principalId eq refId and x.roleDefinitionId eq parent.roleTemplateId and coalesce(x.directoryScopeId, ''/'') eq ''/''')) eq 0"
+                      status: 400
+                      code: Request_BadRequest
+                      message: "One or more added object references already exist for the following modified properties: 'members'."
+                    - "create(in='/roleManagement/directory/roleAssignments', value=object('principalId', refId, 'roleDefinitionId', parent.roleTemplateId, 'directoryScopeId', '/'))"
+            children:
+              # DELETE /directoryRoles/{id}/members/{memberId}/$ref → 204: removes the tenant-wide assignment.
+              $ref:
+                action:
+                  method: DELETE
+                  access: write
+                  status: 204
+                  steps:
+                    - run: refRoleFromPath
+                    - foreach: "filter(query('/roleManagement/directory/roleAssignments'), 'x.principalId eq item.id and x.roleDefinitionId eq refRole.roleTemplateId and coalesce(x.directoryScopeId, ''/'') eq ''/''')"
+                      as: removedAssignment
+                      do: "delete(entity=removedAssignment)"
+
+      directoryRoleTemplates:
+        collection: directoryRoleTemplate
+        permissions: directoryRoles
+        orderBy: displayName
+        deny: [POST, PUT, PATCH, DELETE]
+        notFound: { code: Request_ResourceNotFound, message: "Resource '{key}' does not exist or one of its queried reference-property objects are not present." }
+
+# Built-in role definitions: ids, template ids, descriptions and allowedResourceActions as published in
+# learn.microsoft.com/entra/identity/role-based-access-control/permissions-reference (built-in role ids equal their
+# template ids). Runs before packs/seed.yaml, which assigns the personas' roles.
+seed:
+  - create:
+      in: /roleManagement/directory/roleDefinitions
+      value:
+        id: 62e90394-69f5-4237-9190-012177145e10
+        templateId: 62e90394-69f5-4237-9190-012177145e10
+        displayName: Global Administrator
+        description: 'Can manage all aspects of Microsoft Entra ID and Microsoft services that use Microsoft Entra identities.'
+        isBuiltIn: true
+        rolePermissions:
+          - condition: null
+            excludedResourceActions: []
+            allowedResourceActions: [
+              microsoft.agentRegistry/allEntities/allProperties/allTasks,
+              microsoft.azure.advancedThreatProtection/allEntities/allTasks,
+              microsoft.azure.informationProtection/allEntities/allTasks, microsoft.azure.serviceHealth/allEntities/allTasks,
+              microsoft.azure.supportTickets/allEntities/allTasks, microsoft.backup/allEntities/allProperties/allTasks,
+              microsoft.cloudPC/allEntities/allProperties/allTasks,
+              microsoft.commerce.billing/allEntities/allProperties/allTasks,
+              microsoft.commerce.billing/purchases/standard/read,
+              microsoft.commerce.tenantRelationships/customerDelegatedAdminPrivileges/allProperties/allTasks,
+              microsoft.directory/accessReviews/allProperties/allTasks,
+              microsoft.directory/accessReviews/definitions/allProperties/allTasks,
+              microsoft.directory/adminConsentRequestPolicy/allProperties/allTasks,
+              microsoft.directory/administrativeUnits/allProperties/allTasks,
+              microsoft.directory/agentIdentities/appRoleAssignedTo/update,
+              microsoft.directory/agentIdentities/authentication/update, microsoft.directory/agentIdentities/basic/update,
+              microsoft.directory/agentIdentities/create, microsoft.directory/agentIdentities/delete,
+              microsoft.directory/agentIdentities/disable, microsoft.directory/agentIdentities/enable,
+              microsoft.directory/agentIdentities/owners/update, microsoft.directory/agentIdentities/tag/update,
+              microsoft.directory/agentIdentityBlueprintPrincipals/appRoleAssignedTo/update,
+              microsoft.directory/agentIdentityBlueprintPrincipals/authentication/update,
+              microsoft.directory/agentIdentityBlueprintPrincipals/basic/update,
+              microsoft.directory/agentIdentityBlueprintPrincipals/create,
+              microsoft.directory/agentIdentityBlueprintPrincipals/delete,
+              microsoft.directory/agentIdentityBlueprintPrincipals/disable,
+              microsoft.directory/agentIdentityBlueprintPrincipals/enable,
+              microsoft.directory/agentIdentityBlueprintPrincipals/owners/update,
+              microsoft.directory/agentIdentityBlueprintPrincipals/tag/update,
+              microsoft.directory/agentIdentityBlueprints/allProperties/update,
+              microsoft.directory/agentIdentityBlueprints/appRoles/update,
+              microsoft.directory/agentIdentityBlueprints/audience/update,
+              microsoft.directory/agentIdentityBlueprints/authentication/update,
+              microsoft.directory/agentIdentityBlueprints/basic/update, microsoft.directory/agentIdentityBlueprints/create,
+              microsoft.directory/agentIdentityBlueprints/credentials/update,
+              microsoft.directory/agentIdentityBlueprints/delete, microsoft.directory/agentIdentityBlueprints/owners/update,
+              microsoft.directory/agentIdentityBlueprints/permissions/update,
+              microsoft.directory/agentIdentityBlueprints/tag/update,
+              microsoft.directory/appConsent/appConsentRequests/allProperties/read,
+              microsoft.directory/applications/allProperties/allTasks, microsoft.directory/applications/disablement/update,
+              microsoft.directory/applications/synchronization/standard/read,
+              microsoft.directory/applicationTemplates/instantiate, microsoft.directory/auditLogs/allProperties/read,
+              microsoft.directory/authorizationPolicy/allProperties/allTasks, microsoft.directory/backup/preview/cancel,
+              microsoft.directory/backup/preview/create, microsoft.directory/backup/recovery/cancel,
+              microsoft.directory/backup/recovery/create, microsoft.directory/backup/standard/read,
+              microsoft.directory/bitlockerKeys/key/read, microsoft.directory/bulkJobs/basic/update,
+              microsoft.directory/bulkJobs/create, microsoft.directory/cloudAppSecurity/allProperties/allTasks,
+              microsoft.directory/conditionalAccessPolicies/allProperties/allTasks,
+              microsoft.directory/connectorGroups/allProperties/read,
+              microsoft.directory/connectorGroups/allProperties/update, microsoft.directory/connectorGroups/create,
+              microsoft.directory/connectorGroups/delete, microsoft.directory/connectors/allProperties/read,
+              microsoft.directory/connectors/create, microsoft.directory/contacts/allProperties/allTasks,
+              microsoft.directory/contracts/allProperties/allTasks,
+              microsoft.directory/crossTenantAccessPolicy/allowedCloudEndpoints/update,
+              microsoft.directory/crossTenantAccessPolicy/basic/update,
+              microsoft.directory/crossTenantAccessPolicy/default/b2bCollaboration/update,
+              microsoft.directory/crossTenantAccessPolicy/default/b2bDirectConnect/update,
+              microsoft.directory/crossTenantAccessPolicy/default/crossCloudMeetings/update,
+              microsoft.directory/crossTenantAccessPolicy/default/standard/read,
+              microsoft.directory/crossTenantAccessPolicy/default/tenantRestrictions/update,
+              microsoft.directory/crossTenantAccessPolicy/partners/b2bCollaboration/update,
+              microsoft.directory/crossTenantAccessPolicy/partners/b2bDirectConnect/update,
+              microsoft.directory/crossTenantAccessPolicy/partners/create,
+              microsoft.directory/crossTenantAccessPolicy/partners/crossCloudMeetings/update,
+              microsoft.directory/crossTenantAccessPolicy/partners/delete,
+              microsoft.directory/crossTenantAccessPolicy/partners/identitySynchronization/basic/update,
+              microsoft.directory/crossTenantAccessPolicy/partners/identitySynchronization/create,
+              microsoft.directory/crossTenantAccessPolicy/partners/identitySynchronization/standard/read,
+              microsoft.directory/crossTenantAccessPolicy/partners/standard/read,
+              microsoft.directory/crossTenantAccessPolicy/partners/templates/multiTenantOrganizationIdentitySynchronization/basic/update,
+              microsoft.directory/crossTenantAccessPolicy/partners/templates/multiTenantOrganizationIdentitySynchronization/resetToDefaultSettings,
+              microsoft.directory/crossTenantAccessPolicy/partners/templates/multiTenantOrganizationIdentitySynchronization/standard/read,
+              microsoft.directory/crossTenantAccessPolicy/partners/templates/multiTenantOrganizationPartnerConfiguration/basic/update,
+              microsoft.directory/crossTenantAccessPolicy/partners/templates/multiTenantOrganizationPartnerConfiguration/resetToDefaultSettings,
+              microsoft.directory/crossTenantAccessPolicy/partners/templates/multiTenantOrganizationPartnerConfiguration/standard/read,
+              microsoft.directory/crossTenantAccessPolicy/partners/tenantRestrictions/update,
+              microsoft.directory/crossTenantAccessPolicy/standard/read,
+              microsoft.directory/customAuthenticationExtensions/allProperties/allTasks,
+              microsoft.directory/deletedItems/delete, microsoft.directory/deletedItems/restore,
+              microsoft.directory/deviceLocalCredentials/password/read,
+              microsoft.directory/deviceManagementPolicies/basic/update,
+              microsoft.directory/deviceManagementPolicies/standard/read,
+              microsoft.directory/deviceRegistrationPolicy/basic/update,
+              microsoft.directory/deviceRegistrationPolicy/standard/read, microsoft.directory/devices/allProperties/allTasks,
+              microsoft.directory/devices/permissions/update, microsoft.directory/deviceTemplates/owners/read,
+              microsoft.directory/deviceTemplates/owners/update, microsoft.directory/directoryRoles/allProperties/allTasks,
+              microsoft.directory/directoryRoleTemplates/allProperties/allTasks,
+              microsoft.directory/domains/allProperties/allTasks,
+              microsoft.directory/domains/federationConfiguration/basic/update,
+              microsoft.directory/domains/federationConfiguration/create,
+              microsoft.directory/domains/federationConfiguration/delete,
+              microsoft.directory/domains/federationConfiguration/standard/read,
+              microsoft.directory/entitlementManagement/allProperties/allTasks,
+              microsoft.directory/externalUserProfiles/basic/update, microsoft.directory/externalUserProfiles/delete,
+              microsoft.directory/externalUserProfiles/standard/read, microsoft.directory/groups/allProperties/allTasks,
+              microsoft.directory/groupsAssignableToRoles/allProperties/update,
+              microsoft.directory/groupsAssignableToRoles/assignLicense, microsoft.directory/groupsAssignableToRoles/create,
+              microsoft.directory/groupsAssignableToRoles/delete,
+              microsoft.directory/groupsAssignableToRoles/reprocessLicenseAssignment,
+              microsoft.directory/groupsAssignableToRoles/restore, microsoft.directory/groupSettings/allProperties/allTasks,
+              microsoft.directory/groupSettingTemplates/allProperties/allTasks,
+              microsoft.directory/hybridAuthenticationPolicy/allProperties/allTasks,
+              microsoft.directory/identityProtection/allProperties/allTasks,
+              microsoft.directory/lifecycleWorkflows/workflows/allProperties/allTasks,
+              microsoft.directory/loginOrganizationBranding/allProperties/allTasks,
+              microsoft.directory/multiTenantOrganization/basic/update, microsoft.directory/multiTenantOrganization/create,
+              microsoft.directory/multiTenantOrganization/joinRequest/organizationDetails/update,
+              microsoft.directory/multiTenantOrganization/joinRequest/standard/read,
+              microsoft.directory/multiTenantOrganization/standard/read,
+              microsoft.directory/multiTenantOrganization/tenants/create,
+              microsoft.directory/multiTenantOrganization/tenants/delete,
+              microsoft.directory/multiTenantOrganization/tenants/organizationDetails/read,
+              microsoft.directory/multiTenantOrganization/tenants/organizationDetails/update,
+              microsoft.directory/multiTenantOrganization/tenants/standard/read,
+              microsoft.directory/namedLocations/basic/update, microsoft.directory/namedLocations/create,
+              microsoft.directory/namedLocations/delete, microsoft.directory/namedLocations/standard/read,
+              microsoft.directory/oAuth2PermissionGrants/allProperties/allTasks,
+              microsoft.directory/onPremisesSynchronization/basic/update,
+              microsoft.directory/onPremisesSynchronization/standard/read,
+              microsoft.directory/organization/allProperties/allTasks,
+              microsoft.directory/passwordHashSync/allProperties/allTasks,
+              microsoft.directory/pendingExternalUserProfiles/basic/update,
+              microsoft.directory/pendingExternalUserProfiles/create, microsoft.directory/pendingExternalUserProfiles/delete,
+              microsoft.directory/pendingExternalUserProfiles/standard/read,
+              microsoft.directory/permissionGrantPolicies/basic/update, microsoft.directory/permissionGrantPolicies/create,
+              microsoft.directory/permissionGrantPolicies/delete, microsoft.directory/permissionGrantPolicies/standard/read,
+              microsoft.directory/policies/allProperties/allTasks,
+              microsoft.directory/privilegedIdentityManagement/allProperties/read,
+              microsoft.directory/provisioningLogs/allProperties/read,
+              microsoft.directory/resourceNamespaces/resourceActions/authenticationContext/update,
+              microsoft.directory/roleAssignments/allProperties/allTasks,
+              microsoft.directory/roleDefinitions/allProperties/allTasks,
+              microsoft.directory/scopedRoleMemberships/allProperties/allTasks,
+              microsoft.directory/serviceAction/activateService, microsoft.directory/serviceAction/disableDirectoryFeature,
+              microsoft.directory/serviceAction/enableDirectoryFeature,
+              microsoft.directory/serviceAction/getAvailableExtentionProperties,
+              microsoft.directory/servicePrincipalCreationPolicies/basic/update,
+              microsoft.directory/servicePrincipalCreationPolicies/create,
+              microsoft.directory/servicePrincipalCreationPolicies/delete,
+              microsoft.directory/servicePrincipalCreationPolicies/standard/read,
+              microsoft.directory/servicePrincipals/allProperties/allTasks,
+              microsoft.directory/servicePrincipals/managePermissionGrantsForAll.microsoft-company-admin,
+              microsoft.directory/servicePrincipals/synchronization.cloudTenantToCloudTenant/credentials/manage,
+              microsoft.directory/servicePrincipals/synchronization.cloudTenantToCloudTenant/jobs/manage,
+              microsoft.directory/servicePrincipals/synchronization.cloudTenantToCloudTenant/schema/manage,
+              microsoft.directory/servicePrincipals/synchronization.cloudTenantToExternalSystem/credentials/manage,
+              microsoft.directory/servicePrincipals/synchronization.cloudTenantToExternalSystem/jobs/manage,
+              microsoft.directory/servicePrincipals/synchronization.cloudTenantToExternalSystem/schema/manage,
+              microsoft.directory/servicePrincipals/synchronization/standard/read,
+              microsoft.directory/signInReports/allProperties/read, microsoft.directory/subscribedSkus/allProperties/allTasks,
+              microsoft.directory/tenantManagement/tenants/create, microsoft.directory/users/allProperties/allTasks,
+              microsoft.directory/users/authenticationMethods/basic/update,
+              microsoft.directory/users/authenticationMethods/create, microsoft.directory/users/authenticationMethods/delete,
+              microsoft.directory/users/authenticationMethods/standard/read,
+              microsoft.directory/users/convertExternalToInternalMemberUser,
+              microsoft.directory/verifiableCredentials/configuration/allProperties/read,
+              microsoft.directory/verifiableCredentials/configuration/allProperties/update,
+              microsoft.directory/verifiableCredentials/configuration/contracts/allProperties/read,
+              microsoft.directory/verifiableCredentials/configuration/contracts/allProperties/update,
+              microsoft.directory/verifiableCredentials/configuration/contracts/cards/allProperties/read,
+              microsoft.directory/verifiableCredentials/configuration/contracts/cards/revoke,
+              microsoft.directory/verifiableCredentials/configuration/contracts/create,
+              microsoft.directory/verifiableCredentials/configuration/create,
+              microsoft.directory/verifiableCredentials/configuration/delete, microsoft.dynamics365/allEntities/allTasks,
+              microsoft.edge/allEntities/allProperties/allTasks, microsoft.flow/allEntities/allTasks,
+              microsoft.graph.dataConnect/allEntities/allProperties/allTasks,
+              microsoft.hardware.support/shippingAddress/allProperties/allTasks,
+              microsoft.hardware.support/shippingStatus/allProperties/read,
+              microsoft.hardware.support/warrantyClaims/allProperties/allTasks,
+              microsoft.healthPlatform/allEntities/allProperties/allTasks,
+              microsoft.insights/allEntities/allProperties/allTasks, microsoft.intune/allEntities/allTasks,
+              microsoft.microsoft365.organizationalData/allEntities/allProperties/allTasks,
+              microsoft.networkAccess/allEntities/allProperties/allTasks, microsoft.networkAccess/trafficLogs/standard/read,
+              microsoft.office365.complianceManager/allEntities/allTasks,
+              microsoft.office365.copilot/allEntities/allProperties/allTasks,
+              microsoft.office365.desktopAnalytics/allEntities/allTasks,
+              microsoft.office365.exchange/allEntities/basic/allTasks,
+              microsoft.office365.fileStorageContainers/allEntities/allProperties/allTasks,
+              microsoft.office365.knowledge/contentUnderstanding/allProperties/allTasks,
+              microsoft.office365.knowledge/contentUnderstanding/analytics/allProperties/read,
+              microsoft.office365.knowledge/knowledgeNetwork/allProperties/allTasks,
+              microsoft.office365.knowledge/knowledgeNetwork/topicVisibility/allProperties/allTasks,
+              microsoft.office365.knowledge/learningSources/allProperties/allTasks,
+              microsoft.office365.lockbox/allEntities/allTasks, microsoft.office365.messageCenter/messages/read,
+              microsoft.office365.messageCenter/securityMessages/read,
+              microsoft.office365.migrations/allEntities/allProperties/allTasks,
+              microsoft.office365.network/performance/allProperties/read,
+              microsoft.office365.organizationalMessages/allEntities/allProperties/allTasks,
+              microsoft.office365.protectionCenter/allEntities/allProperties/allTasks,
+              microsoft.office365.search/content/manage, microsoft.office365.securityComplianceCenter/allEntities/allTasks,
+              microsoft.office365.serviceHealth/allEntities/allTasks, microsoft.office365.sharePoint/allEntities/allTasks,
+              microsoft.office365.sharePointAdvancedManagement/allEntities/allProperties/allTasks,
+              microsoft.office365.skypeForBusiness/allEntities/allTasks,
+              microsoft.office365.supportTickets/allEntities/allTasks,
+              microsoft.office365.usageReports/allEntities/allProperties/read,
+              microsoft.office365.userCommunication/allEntities/allTasks,
+              microsoft.office365.webPortal/allEntities/standard/read,
+              microsoft.office365.yammer/allEntities/allProperties/allTasks, microsoft.people/users/photo/read,
+              microsoft.people/users/photo/update, microsoft.peopleAdmin/organization/allProperties/read,
+              microsoft.peopleAdmin/organization/allProperties/update,
+              microsoft.permissionsManagement/allEntities/allProperties/allTasks,
+              microsoft.powerApps.powerBI/allEntities/allTasks, microsoft.powerApps/allEntities/allTasks,
+              microsoft.teams/allEntities/allProperties/allTasks, microsoft.virtualVisits/allEntities/allProperties/allTasks,
+              microsoft.viva.glint/allEntities/allProperties/allTasks,
+              microsoft.viva.goals/allEntities/allProperties/allTasks,
+              microsoft.viva.pulse/allEntities/allProperties/allTasks,
+              microsoft.windows.defenderAdvancedThreatProtection/allEntities/allTasks,
+              microsoft.windows.updatesDeployments/allEntities/allProperties/allTasks
+            ]
+  - create:
+      in: /roleManagement/directory/roleDefinitions
+      value:
+        id: f2ef992c-3afb-46b9-b7cf-a126ee74c451
+        templateId: f2ef992c-3afb-46b9-b7cf-a126ee74c451
+        displayName: Global Reader
+        description: 'Can read everything that a Global Administrator can, but not update anything.'
+        isBuiltIn: true
+        rolePermissions:
+          - condition: null
+            excludedResourceActions: []
+            allowedResourceActions: [
+              microsoft.agentRegistry/allEntities/allProperties/read, microsoft.azure.serviceHealth/allEntities/allTasks,
+              microsoft.backup/allEntities/allProperties/read, microsoft.cloudPC/allEntities/allProperties/read,
+              microsoft.commerce.billing/allEntities/allProperties/read, microsoft.commerce.billing/purchases/standard/read,
+              microsoft.directory/accessReviews/allProperties/read,
+              microsoft.directory/accessReviews/definitions/allProperties/read,
+              microsoft.directory/adminConsentRequestPolicy/allProperties/read,
+              microsoft.directory/administrativeUnits/allProperties/read,
+              microsoft.directory/appConsent/appConsentRequests/allProperties/read,
+              microsoft.directory/applications/allProperties/read,
+              microsoft.directory/applications/synchronization/standard/read,
+              microsoft.directory/auditLogs/allProperties/read, microsoft.directory/authorizationPolicy/standard/read,
+              microsoft.directory/bitlockerKeys/key/read, microsoft.directory/cloudAppSecurity/allProperties/read,
+              microsoft.directory/conditionalAccessPolicies/allProperties/read,
+              microsoft.directory/connectorGroups/allProperties/read, microsoft.directory/connectors/allProperties/read,
+              microsoft.directory/contacts/allProperties/read,
+              microsoft.directory/crossTenantAccessPolicy/default/standard/read,
+              microsoft.directory/crossTenantAccessPolicy/partners/identitySynchronization/standard/read,
+              microsoft.directory/crossTenantAccessPolicy/partners/standard/read,
+              microsoft.directory/crossTenantAccessPolicy/partners/templates/multiTenantOrganizationIdentitySynchronization/standard/read,
+              microsoft.directory/crossTenantAccessPolicy/partners/templates/multiTenantOrganizationPartnerConfiguration/standard/read,
+              microsoft.directory/crossTenantAccessPolicy/standard/read,
+              microsoft.directory/customAuthenticationExtensions/allProperties/read,
+              microsoft.directory/deviceLocalCredentials/standard/read,
+              microsoft.directory/deviceManagementPolicies/standard/read,
+              microsoft.directory/deviceRegistrationPolicy/standard/read, microsoft.directory/devices/allProperties/read,
+              microsoft.directory/directoryRoles/allProperties/read,
+              microsoft.directory/directoryRoleTemplates/allProperties/read, microsoft.directory/domains/allProperties/read,
+              microsoft.directory/domains/federationConfiguration/standard/read,
+              microsoft.directory/entitlementManagement/allProperties/read,
+              microsoft.directory/externalUserProfiles/standard/read, microsoft.directory/groups/allProperties/read,
+              microsoft.directory/groupSettings/allProperties/read,
+              microsoft.directory/groupSettingTemplates/allProperties/read,
+              microsoft.directory/identityProtection/allProperties/read,
+              microsoft.directory/lifecycleWorkflows/workflows/allProperties/read,
+              microsoft.directory/loginOrganizationBranding/allProperties/read,
+              microsoft.directory/multiTenantOrganization/joinRequest/standard/read,
+              microsoft.directory/multiTenantOrganization/standard/read,
+              microsoft.directory/multiTenantOrganization/tenants/organizationDetails/read,
+              microsoft.directory/multiTenantOrganization/tenants/standard/read,
+              microsoft.directory/namedLocations/standard/read, microsoft.directory/oAuth2PermissionGrants/allProperties/read,
+              microsoft.directory/onPremisesSynchronization/standard/read,
+              microsoft.directory/organization/allProperties/read,
+              microsoft.directory/pendingExternalUserProfiles/standard/read,
+              microsoft.directory/permissionGrantPolicies/standard/read, microsoft.directory/policies/allProperties/read,
+              microsoft.directory/privilegedIdentityManagement/allProperties/read,
+              microsoft.directory/provisioningLogs/allProperties/read, microsoft.directory/roleAssignments/allProperties/read,
+              microsoft.directory/roleDefinitions/allProperties/read,
+              microsoft.directory/scopedRoleMemberships/allProperties/read,
+              microsoft.directory/serviceAction/getAvailableExtentionProperties,
+              microsoft.directory/servicePrincipalCreationPolicies/standard/read,
+              microsoft.directory/servicePrincipals/allProperties/read,
+              microsoft.directory/servicePrincipals/synchronization/standard/read,
+              microsoft.directory/signInReports/allProperties/read, microsoft.directory/subscribedSkus/allProperties/read,
+              microsoft.directory/users/allProperties/read,
+              microsoft.directory/users/authenticationMethods/standard/restrictedRead,
+              microsoft.directory/verifiableCredentials/configuration/allProperties/read,
+              microsoft.directory/verifiableCredentials/configuration/contracts/allProperties/read,
+              microsoft.directory/verifiableCredentials/configuration/contracts/cards/allProperties/read,
+              microsoft.edge/allEntities/allProperties/read, microsoft.graph.dataConnect/allEntities/allProperties/read,
+              microsoft.hardware.support/shippingAddress/allProperties/read,
+              microsoft.hardware.support/shippingStatus/allProperties/read,
+              microsoft.hardware.support/warrantyClaims/allProperties/read,
+              microsoft.healthPlatform/allEntities/allProperties/read, microsoft.insights/allEntities/allProperties/read,
+              microsoft.microsoft365.organizationalData/allEntities/allProperties/read,
+              microsoft.networkAccess/allEntities/allProperties/read,
+              microsoft.office365.copilot/allEntities/allProperties/read,
+              microsoft.office365.fileStorageContainers/allEntities/allProperties/read,
+              microsoft.office365.messageCenter/messages/read, microsoft.office365.messageCenter/securityMessages/read,
+              microsoft.office365.network/performance/allProperties/read,
+              microsoft.office365.organizationalMessages/allEntities/allProperties/read,
+              microsoft.office365.protectionCenter/allEntities/allProperties/read,
+              microsoft.office365.securityComplianceCenter/allEntities/read,
+              microsoft.office365.serviceHealth/allEntities/allTasks,
+              microsoft.office365.usageReports/allEntities/allProperties/read,
+              microsoft.office365.webPortal/allEntities/standard/read,
+              microsoft.office365.yammer/allEntities/allProperties/read,
+              microsoft.permissionsManagement/allEntities/allProperties/read, microsoft.teams/allEntities/allProperties/read,
+              microsoft.virtualVisits/allEntities/allProperties/read, microsoft.viva.glint/allEntities/allProperties/read,
+              microsoft.viva.goals/allEntities/allProperties/read, microsoft.viva.pulse/allEntities/allProperties/read,
+              microsoft.windows.updatesDeployments/allEntities/allProperties/read
+            ]
+  - create:
+      in: /roleManagement/directory/roleDefinitions
+      value:
+        id: e8611ab8-c189-46e8-94e1-60213ab1f814
+        templateId: e8611ab8-c189-46e8-94e1-60213ab1f814
+        displayName: Privileged Role Administrator
+        description: 'Can manage role assignments in Microsoft Entra ID, and all aspects of Privileged Identity Management.'
+        isBuiltIn: true
+        rolePermissions:
+          - condition: null
+            excludedResourceActions: []
+            allowedResourceActions: [
+              microsoft.directory/accessReviews/definitions.applications/allProperties/read,
+              microsoft.directory/accessReviews/definitions.directoryRoles/allProperties/allTasks,
+              microsoft.directory/accessReviews/definitions.groups/allProperties/read,
+              microsoft.directory/accessReviews/definitions.groupsAssignableToRoles/allProperties/update,
+              microsoft.directory/accessReviews/definitions.groupsAssignableToRoles/create,
+              microsoft.directory/accessReviews/definitions.groupsAssignableToRoles/delete,
+              microsoft.directory/administrativeUnits/allProperties/allTasks,
+              microsoft.directory/authorizationPolicy/allProperties/allTasks,
+              microsoft.directory/directoryRoles/allProperties/allTasks,
+              microsoft.directory/groupsAssignableToRoles/allProperties/update,
+              microsoft.directory/groupsAssignableToRoles/assignLicense, microsoft.directory/groupsAssignableToRoles/create,
+              microsoft.directory/groupsAssignableToRoles/delete,
+              microsoft.directory/groupsAssignableToRoles/reprocessLicenseAssignment,
+              microsoft.directory/groupsAssignableToRoles/restore,
+              microsoft.directory/oAuth2PermissionGrants/allProperties/allTasks,
+              microsoft.directory/permissionGrantPolicies/allProperties/read,
+              microsoft.directory/permissionGrantPolicies/allProperties/update,
+              microsoft.directory/permissionGrantPolicies/create, microsoft.directory/permissionGrantPolicies/delete,
+              microsoft.directory/privilegedIdentityManagement/allProperties/allTasks,
+              microsoft.directory/roleAssignments/allProperties/allTasks,
+              microsoft.directory/roleDefinitions/allProperties/allTasks,
+              microsoft.directory/scopedRoleMemberships/allProperties/allTasks,
+              microsoft.directory/servicePrincipals/appRoleAssignedTo/update,
+              microsoft.directory/servicePrincipals/managePermissionGrantsForAll.microsoft-company-admin,
+              microsoft.directory/servicePrincipals/permissions/update,
+              microsoft.office365.webPortal/allEntities/standard/read
+            ]
+  - create:
+      in: /roleManagement/directory/roleDefinitions
+      value:
+        id: fe930be7-5e62-47db-91af-98c3a49a38b1
+        templateId: fe930be7-5e62-47db-91af-98c3a49a38b1
+        displayName: User Administrator
+        description: 'Can manage all aspects of users and groups, including resetting passwords for limited admins.'
+        isBuiltIn: true
+        rolePermissions:
+          - condition: null
+            excludedResourceActions: []
+            allowedResourceActions: [
+              microsoft.azure.serviceHealth/allEntities/allTasks, microsoft.azure.supportTickets/allEntities/allTasks,
+              microsoft.directory/accessReviews/definitions.applications/allProperties/allTasks,
+              microsoft.directory/accessReviews/definitions.directoryRoles/allProperties/read,
+              microsoft.directory/accessReviews/definitions.entitlementManagement/allProperties/allTasks,
+              microsoft.directory/accessReviews/definitions.groups/allProperties/read,
+              microsoft.directory/accessReviews/definitions.groups/allProperties/update,
+              microsoft.directory/accessReviews/definitions.groups/create,
+              microsoft.directory/accessReviews/definitions.groups/delete, microsoft.directory/contacts/basic/update,
+              microsoft.directory/contacts/create, microsoft.directory/contacts/delete,
+              microsoft.directory/deletedItems.groups/restore, microsoft.directory/deletedItems.users/restore,
+              microsoft.directory/entitlementManagement/allProperties/allTasks,
+              microsoft.directory/groups.unified/assignedLabels/update, microsoft.directory/groups/assignLicense,
+              microsoft.directory/groups/basic/update, microsoft.directory/groups/classification/update,
+              microsoft.directory/groups/create, microsoft.directory/groups/delete,
+              microsoft.directory/groups/dynamicMembershipRule/update, microsoft.directory/groups/groupType/update,
+              microsoft.directory/groups/hiddenMembers/read, microsoft.directory/groups/members/update,
+              microsoft.directory/groups/onPremWriteBack/update, microsoft.directory/groups/owners/update,
+              microsoft.directory/groups/reprocessLicenseAssignment, microsoft.directory/groups/restore,
+              microsoft.directory/groups/settings/update, microsoft.directory/groups/visibility/update,
+              microsoft.directory/oAuth2PermissionGrants/allProperties/allTasks,
+              microsoft.directory/onPremisesSynchronization/standard/read, microsoft.directory/policies/standard/read,
+              microsoft.directory/servicePrincipals/appRoleAssignedTo/update, microsoft.directory/users/assignLicense,
+              microsoft.directory/users/basic/update, microsoft.directory/users/convertExternalToInternalMemberUser,
+              microsoft.directory/users/create, microsoft.directory/users/delete, microsoft.directory/users/disable,
+              microsoft.directory/users/enable, microsoft.directory/users/invalidateAllRefreshTokens,
+              microsoft.directory/users/inviteGuest, microsoft.directory/users/lifeCycleInfo/read,
+              microsoft.directory/users/manager/update, microsoft.directory/users/password/update,
+              microsoft.directory/users/photo/update, microsoft.directory/users/reprocessLicenseAssignment,
+              microsoft.directory/users/restore, microsoft.directory/users/sponsors/update,
+              microsoft.directory/users/usageLocation/update, microsoft.directory/users/userPrincipalName/update,
+              microsoft.office365.serviceHealth/allEntities/allTasks, microsoft.office365.supportTickets/allEntities/allTasks,
+              microsoft.office365.webPortal/allEntities/standard/read
+            ]
+  - create:
+      in: /roleManagement/directory/roleDefinitions
+      value:
+        id: 9b895d92-2cd3-44c7-9d02-a6ac2d5ea5c3
+        templateId: 9b895d92-2cd3-44c7-9d02-a6ac2d5ea5c3
+        displayName: Application Administrator
+        description: 'Can create and manage all aspects of app registrations and enterprise apps.'
+        isBuiltIn: true
+        rolePermissions:
+          - condition: null
+            excludedResourceActions: []
+            allowedResourceActions: [
+              microsoft.azure.serviceHealth/allEntities/allTasks, microsoft.azure.supportTickets/allEntities/allTasks,
+              microsoft.directory/adminConsentRequestPolicy/allProperties/allTasks,
+              microsoft.directory/appConsent/appConsentRequests/allProperties/read,
+              microsoft.directory/applicationPolicies/basic/update, microsoft.directory/applicationPolicies/create,
+              microsoft.directory/applicationPolicies/delete, microsoft.directory/applicationPolicies/owners/read,
+              microsoft.directory/applicationPolicies/owners/update,
+              microsoft.directory/applicationPolicies/policyAppliedTo/read,
+              microsoft.directory/applicationPolicies/standard/read, microsoft.directory/applications/applicationProxy/read,
+              microsoft.directory/applications/applicationProxy/update,
+              microsoft.directory/applications/applicationProxyAuthentication/update,
+              microsoft.directory/applications/applicationProxySslCertificate/update,
+              microsoft.directory/applications/applicationProxyUrlSettings/update,
+              microsoft.directory/applications/appRoles/update, microsoft.directory/applications/audience/update,
+              microsoft.directory/applications/authentication/update, microsoft.directory/applications/basic/update,
+              microsoft.directory/applications/create, microsoft.directory/applications/credentials/update,
+              microsoft.directory/applications/delete, microsoft.directory/applications/disablement/update,
+              microsoft.directory/applications/extensionProperties/update, microsoft.directory/applications/notes/update,
+              microsoft.directory/applications/owners/update, microsoft.directory/applications/permissions/update,
+              microsoft.directory/applications/policies/update,
+              microsoft.directory/applications/synchronization/standard/read, microsoft.directory/applications/tag/update,
+              microsoft.directory/applications/verification/update, microsoft.directory/applicationTemplates/instantiate,
+              microsoft.directory/auditLogs/allProperties/read, microsoft.directory/connectorGroups/allProperties/read,
+              microsoft.directory/connectorGroups/allProperties/update, microsoft.directory/connectorGroups/create,
+              microsoft.directory/connectorGroups/delete, microsoft.directory/connectors/allProperties/read,
+              microsoft.directory/connectors/create,
+              microsoft.directory/customAuthenticationExtensions/allProperties/allTasks,
+              microsoft.directory/deletedItems.applications/delete, microsoft.directory/deletedItems.applications/restore,
+              microsoft.directory/oAuth2PermissionGrants/allProperties/allTasks,
+              microsoft.directory/provisioningLogs/allProperties/read,
+              microsoft.directory/servicePrincipals/appRoleAssignedTo/update,
+              microsoft.directory/servicePrincipals/audience/update,
+              microsoft.directory/servicePrincipals/authentication/update, microsoft.directory/servicePrincipals/basic/update,
+              microsoft.directory/servicePrincipals/create, microsoft.directory/servicePrincipals/credentials/update,
+              microsoft.directory/servicePrincipals/delete, microsoft.directory/servicePrincipals/disable,
+              microsoft.directory/servicePrincipals/enable,
+              microsoft.directory/servicePrincipals/getPasswordSingleSignOnCredentials,
+              microsoft.directory/servicePrincipals/managePasswordSingleSignOnCredentials,
+              microsoft.directory/servicePrincipals/managePermissionGrantsForAll.microsoft-application-admin,
+              microsoft.directory/servicePrincipals/notes/update, microsoft.directory/servicePrincipals/owners/update,
+              microsoft.directory/servicePrincipals/permissions/update, microsoft.directory/servicePrincipals/policies/update,
+              microsoft.directory/servicePrincipals/synchronization.cloudTenantToExternalSystem/credentials/manage,
+              microsoft.directory/servicePrincipals/synchronization.cloudTenantToExternalSystem/jobs/manage,
+              microsoft.directory/servicePrincipals/synchronization.cloudTenantToExternalSystem/schema/manage,
+              microsoft.directory/servicePrincipals/synchronization/standard/read,
+              microsoft.directory/servicePrincipals/synchronizationCredentials/manage,
+              microsoft.directory/servicePrincipals/synchronizationJobs/manage,
+              microsoft.directory/servicePrincipals/synchronizationSchema/manage,
+              microsoft.directory/servicePrincipals/tag/update, microsoft.directory/signInReports/allProperties/read,
+              microsoft.office365.serviceHealth/allEntities/allTasks, microsoft.office365.supportTickets/allEntities/allTasks,
+              microsoft.office365.webPortal/allEntities/standard/read
+            ]
+  - create:
+      in: /roleManagement/directory/roleDefinitions
+      value:
+        id: 158c047a-c907-4556-b7ef-446551a6b5f7
+        templateId: 158c047a-c907-4556-b7ef-446551a6b5f7
+        displayName: Cloud Application Administrator
+        description: 'Can create and manage all aspects of app registrations and enterprise apps except App Proxy.'
+        isBuiltIn: true
+        rolePermissions:
+          - condition: null
+            excludedResourceActions: []
+            allowedResourceActions: [
+              microsoft.azure.serviceHealth/allEntities/allTasks, microsoft.azure.supportTickets/allEntities/allTasks,
+              microsoft.directory/adminConsentRequestPolicy/allProperties/allTasks,
+              microsoft.directory/appConsent/appConsentRequests/allProperties/read,
+              microsoft.directory/applicationPolicies/basic/update, microsoft.directory/applicationPolicies/create,
+              microsoft.directory/applicationPolicies/delete, microsoft.directory/applicationPolicies/owners/read,
+              microsoft.directory/applicationPolicies/owners/update,
+              microsoft.directory/applicationPolicies/policyAppliedTo/read,
+              microsoft.directory/applicationPolicies/standard/read, microsoft.directory/applications/appRoles/update,
+              microsoft.directory/applications/audience/update, microsoft.directory/applications/authentication/update,
+              microsoft.directory/applications/basic/update, microsoft.directory/applications/create,
+              microsoft.directory/applications/credentials/update, microsoft.directory/applications/delete,
+              microsoft.directory/applications/disablement/update,
+              microsoft.directory/applications/extensionProperties/update, microsoft.directory/applications/notes/update,
+              microsoft.directory/applications/owners/update, microsoft.directory/applications/permissions/update,
+              microsoft.directory/applications/policies/update,
+              microsoft.directory/applications/synchronization/standard/read, microsoft.directory/applications/tag/update,
+              microsoft.directory/applications/verification/update, microsoft.directory/applicationTemplates/instantiate,
+              microsoft.directory/auditLogs/allProperties/read, microsoft.directory/deletedItems.applications/delete,
+              microsoft.directory/deletedItems.applications/restore,
+              microsoft.directory/oAuth2PermissionGrants/allProperties/allTasks,
+              microsoft.directory/provisioningLogs/allProperties/read,
+              microsoft.directory/servicePrincipals/appRoleAssignedTo/update,
+              microsoft.directory/servicePrincipals/audience/update,
+              microsoft.directory/servicePrincipals/authentication/update, microsoft.directory/servicePrincipals/basic/update,
+              microsoft.directory/servicePrincipals/create, microsoft.directory/servicePrincipals/credentials/update,
+              microsoft.directory/servicePrincipals/delete, microsoft.directory/servicePrincipals/disable,
+              microsoft.directory/servicePrincipals/enable,
+              microsoft.directory/servicePrincipals/getPasswordSingleSignOnCredentials,
+              microsoft.directory/servicePrincipals/managePasswordSingleSignOnCredentials,
+              microsoft.directory/servicePrincipals/managePermissionGrantsForAll.microsoft-application-admin,
+              microsoft.directory/servicePrincipals/notes/update, microsoft.directory/servicePrincipals/owners/update,
+              microsoft.directory/servicePrincipals/permissions/update, microsoft.directory/servicePrincipals/policies/update,
+              microsoft.directory/servicePrincipals/synchronization.cloudTenantToExternalSystem/credentials/manage,
+              microsoft.directory/servicePrincipals/synchronization.cloudTenantToExternalSystem/jobs/manage,
+              microsoft.directory/servicePrincipals/synchronization.cloudTenantToExternalSystem/schema/manage,
+              microsoft.directory/servicePrincipals/synchronization/standard/read,
+              microsoft.directory/servicePrincipals/synchronizationCredentials/manage,
+              microsoft.directory/servicePrincipals/synchronizationJobs/manage,
+              microsoft.directory/servicePrincipals/synchronizationSchema/manage,
+              microsoft.directory/servicePrincipals/tag/update, microsoft.directory/signInReports/allProperties/read,
+              microsoft.office365.serviceHealth/allEntities/allTasks, microsoft.office365.supportTickets/allEntities/allTasks,
+              microsoft.office365.webPortal/allEntities/standard/read
+            ]
+  - create:
+      in: /roleManagement/directory/roleDefinitions
+      value:
+        id: 11648597-926c-4cf3-9c36-bcebb0ba8dcc
+        templateId: 11648597-926c-4cf3-9c36-bcebb0ba8dcc
+        displayName: Power Platform Administrator
+        description: 'Manage all aspects of Microsoft Dynamics 365, Power Apps and Power Automate.'
+        isBuiltIn: true
+        rolePermissions:
+          - condition: null
+            excludedResourceActions: []
+            allowedResourceActions: [
+              microsoft.azure.serviceHealth/allEntities/allTasks, microsoft.azure.supportTickets/allEntities/allTasks,
+              microsoft.dynamics365/allEntities/allTasks, microsoft.flow/allEntities/allTasks,
+              microsoft.office365.serviceHealth/allEntities/allTasks, microsoft.office365.supportTickets/allEntities/allTasks,
+              microsoft.office365.webPortal/allEntities/standard/read, microsoft.powerApps/allEntities/allTasks
+            ]
+  - create:
+      in: /roleManagement/directory/roleDefinitions
+      value:
+        id: 44367163-eba1-44c3-98af-f5787879f96a
+        templateId: 44367163-eba1-44c3-98af-f5787879f96a
+        displayName: Dynamics 365 Administrator
+        description: 'Can manage all aspects of the Dynamics 365 product.'
+        isBuiltIn: true
+        rolePermissions:
+          - condition: null
+            excludedResourceActions: []
+            allowedResourceActions: [
+              microsoft.azure.serviceHealth/allEntities/allTasks, microsoft.azure.supportTickets/allEntities/allTasks,
+              microsoft.dynamics365/allEntities/allTasks, microsoft.office365.serviceHealth/allEntities/allTasks,
+              microsoft.office365.supportTickets/allEntities/allTasks, microsoft.office365.webPortal/allEntities/standard/read
+            ]
+  - create:
+      in: /roleManagement/directory/roleDefinitions
+      value:
+        id: 69091246-20e8-4a56-aa4d-066075b2a7a8
+        templateId: 69091246-20e8-4a56-aa4d-066075b2a7a8
+        displayName: Teams Administrator
+        description: 'Can manage the Microsoft Teams service.'
+        isBuiltIn: true
+        rolePermissions:
+          - condition: null
+            excludedResourceActions: []
+            allowedResourceActions: [
+              microsoft.azure.serviceHealth/allEntities/allTasks, microsoft.azure.supportTickets/allEntities/allTasks,
+              microsoft.directory/authorizationPolicy/standard/read,
+              microsoft.directory/crossTenantAccessPolicy/allowedCloudEndpoints/update,
+              microsoft.directory/crossTenantAccessPolicy/default/crossCloudMeetings/update,
+              microsoft.directory/crossTenantAccessPolicy/default/standard/read,
+              microsoft.directory/crossTenantAccessPolicy/partners/create,
+              microsoft.directory/crossTenantAccessPolicy/partners/crossCloudMeetings/update,
+              microsoft.directory/crossTenantAccessPolicy/partners/standard/read,
+              microsoft.directory/crossTenantAccessPolicy/standard/read,
+              microsoft.directory/externalUserProfiles/basic/update, microsoft.directory/externalUserProfiles/delete,
+              microsoft.directory/externalUserProfiles/standard/read,
+              microsoft.directory/groups.unified/assignedLabels/update, microsoft.directory/groups.unified/basic/update,
+              microsoft.directory/groups.unified/create, microsoft.directory/groups.unified/delete,
+              microsoft.directory/groups.unified/members/update, microsoft.directory/groups.unified/owners/update,
+              microsoft.directory/groups.unified/restore, microsoft.directory/groups/hiddenMembers/read,
+              microsoft.directory/pendingExternalUserProfiles/basic/update,
+              microsoft.directory/pendingExternalUserProfiles/create, microsoft.directory/pendingExternalUserProfiles/delete,
+              microsoft.directory/pendingExternalUserProfiles/standard/read,
+              microsoft.directory/permissionGrantPolicies/standard/read,
+              microsoft.office365.network/performance/allProperties/read,
+              microsoft.office365.serviceHealth/allEntities/allTasks,
+              microsoft.office365.skypeForBusiness/allEntities/allTasks,
+              microsoft.office365.supportTickets/allEntities/allTasks,
+              microsoft.office365.usageReports/allEntities/allProperties/read,
+              microsoft.office365.webPortal/allEntities/standard/read, microsoft.teams/allEntities/allProperties/allTasks
+            ]
+  - create:
+      in: /roleManagement/directory/roleDefinitions
+      value:
+        id: b0f54661-2d74-4c50-afa3-1ec803f12efe
+        templateId: b0f54661-2d74-4c50-afa3-1ec803f12efe
+        displayName: Billing Administrator
+        description: 'Can perform common billing related tasks like updating payment information.'
+        isBuiltIn: true
+        rolePermissions:
+          - condition: null
+            excludedResourceActions: []
+            allowedResourceActions: [
+              microsoft.azure.serviceHealth/allEntities/allTasks, microsoft.azure.supportTickets/allEntities/allTasks,
+              microsoft.commerce.billing/allEntities/allProperties/allTasks, microsoft.directory/organization/basic/update,
+              microsoft.office365.serviceHealth/allEntities/allTasks, microsoft.office365.supportTickets/allEntities/allTasks,
+              microsoft.office365.webPortal/allEntities/standard/read
+            ]
+  - create:
+      in: /roleManagement/directory/roleDefinitions
+      value:
+        id: 88d8e3e3-8f55-4a1e-953a-9b9898b8876b
+        templateId: 88d8e3e3-8f55-4a1e-953a-9b9898b8876b
+        displayName: Directory Readers
+        description: 'Can read basic directory information. Commonly used to grant directory read access to applications and guests.'
+        isBuiltIn: true
+        rolePermissions:
+          - condition: null
+            excludedResourceActions: []
+            allowedResourceActions: [
+              microsoft.directory/administrativeUnits/members/read, microsoft.directory/administrativeUnits/standard/read,
+              microsoft.directory/applicationPolicies/standard/read, microsoft.directory/applications/owners/read,
+              microsoft.directory/applications/policies/read, microsoft.directory/applications/standard/read,
+              microsoft.directory/contacts/memberOf/read, microsoft.directory/contacts/standard/read,
+              microsoft.directory/contracts/standard/read, microsoft.directory/devices/memberOf/read,
+              microsoft.directory/devices/registeredOwners/read, microsoft.directory/devices/registeredUsers/read,
+              microsoft.directory/devices/standard/read, microsoft.directory/directoryRoles/eligibleMembers/read,
+              microsoft.directory/directoryRoles/members/read, microsoft.directory/directoryRoles/standard/read,
+              microsoft.directory/domains/standard/read, microsoft.directory/groups/appRoleAssignments/read,
+              microsoft.directory/groups/memberOf/read, microsoft.directory/groups/members/read,
+              microsoft.directory/groups/owners/read, microsoft.directory/groups/settings/read,
+              microsoft.directory/groups/standard/read, microsoft.directory/groupSettings/standard/read,
+              microsoft.directory/groupSettingTemplates/standard/read,
+              microsoft.directory/oAuth2PermissionGrants/standard/read, microsoft.directory/organization/standard/read,
+              microsoft.directory/organization/trustedCAsForPasswordlessAuth/read,
+              microsoft.directory/roleAssignments/standard/read, microsoft.directory/roleDefinitions/standard/read,
+              microsoft.directory/servicePrincipals/appRoleAssignedTo/read,
+              microsoft.directory/servicePrincipals/appRoleAssignments/read,
+              microsoft.directory/servicePrincipals/memberOf/read,
+              microsoft.directory/servicePrincipals/oAuth2PermissionGrants/read,
+              microsoft.directory/servicePrincipals/ownedObjects/read, microsoft.directory/servicePrincipals/owners/read,
+              microsoft.directory/servicePrincipals/policies/read, microsoft.directory/servicePrincipals/standard/read,
+              microsoft.directory/subscribedSkus/standard/read, microsoft.directory/users/appRoleAssignments/read,
+              microsoft.directory/users/deviceForResourceAccount/read, microsoft.directory/users/directReports/read,
+              microsoft.directory/users/invitedBy/read, microsoft.directory/users/licenseDetails/read,
+              microsoft.directory/users/manager/read, microsoft.directory/users/memberOf/read,
+              microsoft.directory/users/oAuth2PermissionGrants/read, microsoft.directory/users/ownedDevices/read,
+              microsoft.directory/users/ownedObjects/read, microsoft.directory/users/photo/read,
+              microsoft.directory/users/registeredDevices/read, microsoft.directory/users/scopedRoleMemberOf/read,
+              microsoft.directory/users/sponsorOf/read, microsoft.directory/users/sponsors/read,
+              microsoft.directory/users/standard/read
+            ]

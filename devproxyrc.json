@@ -1,0 +1,69 @@
+{
+  "$schema": "https://raw.githubusercontent.com/dotnet/dev-proxy/main/schemas/v4.1.0/rc.schema.json",
+  "plugins": [
+    {
+      "name": "RewritePlugin",
+      "enabled": true,
+      "pluginPath": "~appFolder/plugins/DevProxy.Plugins.dll",
+      "configSection": "llmRewrites",
+      "urlsToWatch": [
+        "https://api.openai.com/*"
+      ]
+    },
+    {
+      "name": "GraphSimulatorPlugin",
+      "enabled": true,
+      "pluginPath": "src/GraphSimulator.DevProxyPlugin/bin/Debug/net11.0/GraphSimulator.DevProxyPlugin.dll",
+      "configSection": "graphSimulator",
+      "urlsToWatch": [
+        "https://graph.microsoft.com/*",
+        "https://graph.microsoft.us/*",
+        "https://dod-graph.microsoft.us/*",
+        "https://microsoftgraph.chinacloudapi.cn/*",
+        "https://login.microsoftonline.com/*",
+        "https://login.microsoft.com/*",
+        "https://login.windows.net/*",
+        "https://sts.windows.net/*",
+        "https://login.microsoftonline.us/*",
+        "https://login.chinacloudapi.cn/*",
+        "http://169.254.169.254/*",
+        "https://workiq.svc.cloud.microsoft/*",
+        "https://management.azure.com/*",
+        "https://management.usgovcloudapi.net/*",
+        "https://management.chinacloudapi.cn/*",
+        "https://*.vault.azure.net/*",
+        "https://*.vault.usgovcloudapi.net/*",
+        "https://*.vault.azure.cn/*",
+        "https://login.botframework.com/*",
+        "https://smba.trafficmanager.net/*",
+        "https://smba.infra.gcc.teams.microsoft.com/*",
+        "https://smba.infra.gov.teams.microsoft.us/*",
+        "https://smba.infra.dod.teams.microsoft.us/*",
+        "https://api.bap.microsoft.com/*",
+        "https://api.powerplatform.com/*",
+        "https://*.api.powerplatform.com/*",
+        "https://api.powerapps.com/*",
+        "https://*.dynamics.com/*",
+        "https://*.azure-apim.net/*",
+        "https://*.azure-apihub.net/*",
+        "https://contoso.sharepoint.com/*",
+        "https://azcliprod.blob.core.windows.net/*"
+      ]
+    }
+  ],
+  "urlsToWatch": [],
+  "llmRewrites": {
+    "$schema": "https://raw.githubusercontent.com/dotnet/dev-proxy/main/schemas/v4.1.0/rewriteplugin.schema.json",
+    "rewritesFile": "devproxy/llm-rewrites.json"
+  },
+  "graphSimulator": {
+    "manifest": "packs/simulator.yaml",
+    "unimplementedRoutes": "notFound"
+  },
+  "asSystemProxy": false,
+  "logLevel": "information",
+  "newVersionNotification": "none",
+  "showSkipMessages": false,
+  "showTimestamps": true,
+  "validateSchemas": true
+}

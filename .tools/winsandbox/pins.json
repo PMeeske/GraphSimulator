@@ -1,0 +1,75 @@
+{
+  "_comment": "Everything the Windows sandboxes need from the internet, pinned. Downloads happen on the HOST only (downloads.py), are verified against the sha256 below and handed to Windows offline. 'hash_source' says where the expected digest comes from.",
+  "images": {
+    "windows": {
+      "ref": "dockurr/windows@sha256:16fd7c39a3e48bb946d29c59dc6015942e5b900a1fa5d7e5552053bfc48ee2ea",
+      "note": "dockur/windows v6.06 (image created 2026-10-05). Also used, with entrypoint python3, as the egress/ingress forwarder sidecar, so no second image is trusted."
+    },
+    "smoke": {
+      "ref": "hello-world@sha256:1e4c05b897a751332ce85c7e9449da2d93514ea2dea6dbb0e2753c9e949b2bfa",
+      "note": "rootless docker smoke test only"
+    }
+  },
+  "files": {
+    "windows_iso": {
+      "file": "win11x64-enterprise-eval-26200.6584.iso",
+      "url": "https://software-static.download.prss.microsoft.com/dbazure/888969d5-f34g-4e03-ac9d-1f9786c66749/26200.6584.250915-1905.25h2_ge_release_svc_refresh_CLIENTENTERPRISEEVAL_OEMRET_x64FRE_en-us.iso",
+      "size": 7092807680,
+      "sha256": "a61adeab895ef5a4db436e0a7011c92a2ff17bb0357f58b13bbc4062e535e7b9",
+      "version": "Windows 11 Enterprise Evaluation 25H2 build 26200.6584 en-US x64 (90-day evaluation)",
+      "hash_source": "Microsoft CDN (software-static.download.prss.microsoft.com), the eval-center media dockur selects for VERSION=11e; Microsoft does not publish a digest for evaluation media, the expected sha256+size are the ones pinned in dockur/windows src/define.sh (win11x64-enterprise-eval)"
+    },
+    "node_msi": {
+      "file": "node-v22.23.5-x64.msi",
+      "url": "https://nodejs.org/dist/v22.23.5/node-v22.23.5-x64.msi",
+      "sha256": "963a110509eca7e0d6cc009095ccb4117e26d59287876a056b79293ae3fef238",
+      "version": "22.23.5",
+      "hash_source": "https://nodejs.org/dist/v22.23.5/SHASUMS256.txt (Node.js 22 LTS)"
+    },
+    "az_msi": {
+      "file": "azure-cli-2.94.0-x64.msi",
+      "url": "https://azcliprod.blob.core.windows.net/msi/azure-cli-2.94.0-x64.msi",
+      "sha256": "1417a6ee1278ba34ac5b61a8d25c561d30ea50e377077a3c30a00bc7724623e6",
+      "version": "2.94.0",
+      "hash_source": "GitHub release Azure/azure-cli azure-cli-2.94.0, 'SHA256 hashes of the release artifacts'"
+    },
+    "innosetup": {
+      "file": "innosetup-6.7.4.exe",
+      "url": "https://github.com/jrsoftware/issrc/releases/download/is-6_7_4/innosetup-6.7.4.exe",
+      "sha256": "a549929319f9120716677c685535ca4671e4b937b5fdc87e2585f32d8eb30e8c",
+      "version": "6.7.4",
+      "authenticode": "Pyrsys B.V.",
+      "hash_source": "GitHub release jrsoftware/issrc is-6_7_4 asset digest (the download page links this asset; signed by Pyrsys B.V., checked again inside Windows)"
+    },
+    "qemu_ga": {
+      "file": "qemu-ga-x86_64-110.2.3-2.msi",
+      "url": "https://fedorapeople.org/groups/virt/virtio-win/direct-downloads/archive-qemu-ga/qemu-ga-win-110.2.3-2.el10/qemu-ga-x86_64.msi",
+      "sha256": null,
+      "version": "110.2.3-2.el10",
+      "hash_source": "virtio-win publishes no digest: trust on first use (sha256 recorded in downloads.lock.json on first download, enforced afterwards) plus the Authenticode signature checked inside Windows before installing"
+    },
+    "bundle_node_zip": {
+      "file": "node-v24.22.3-win-x64.zip",
+      "url": "https://nodejs.org/dist/v24.22.3/node-v24.22.3-win-x64.zip",
+      "sha256": "e612af99f626ab415ea225af6bce5c971feb448cb5cae250bb1c3fa50c5f7d9f",
+      "version": "24.22.3",
+      "hash_source": "the app's infra/versions.json bundled.node pin = nodejs.org SHASUMS256.txt; pre-seeds package-setup.mjs --bundle-tools build-cache so the build needs no internet"
+    },
+    "bundle_az_zip": {
+      "file": "azure-cli-2.93.0-x64.zip",
+      "url": "https://azcliprod.blob.core.windows.net/zip/azure-cli-2.93.0-x64.zip",
+      "sha256": "92a140542917fb9983784189f8cfc1c9986d525bb56267d497e3674ba7642dd6",
+      "version": "2.93.0",
+      "hash_source": "the app's infra/versions.json bundled.azureCli pin = GitHub release azure-cli-2.93.0 SHA256 list"
+    },
+    "mingit": {
+      "file": "MinGit-2.56.1.2-64-bit.zip",
+      "url": "https://github.com/git-for-windows/git/releases/download/v2.56.1.windows.2/MinGit-2.56.1.2-64-bit.zip",
+      "size": 52686313,
+      "sha256": "e9a9cad9be796c049d2bf709aadb728d85615011675b8e0c67548bda66f30d28",
+      "version": "2.56.1.2",
+      "hash_source": "GitHub release git-for-windows/git v2.56.1.windows.2, the SHA-256 table in its release notes",
+      "note": "git for tests that need it inside a Windows sandbox; unpacked into a test sandbox, not into the golden image"
+    }
+  }
+}

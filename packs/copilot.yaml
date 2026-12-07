@@ -1,0 +1,286 @@
+# Microsoft 365 Copilot APIs (Microsoft Graph):
+#   POST /copilot/retrieval                          Retrieval API (grounding over SharePoint/OneDrive/connectors)
+#   POST /copilot/conversations, …/{id}/chat         Chat API (+ chatOverStream as server-sent events)
+#   GET  /copilot/users/{id}/interactionHistory/getAllEnterpriseInteractions   AI interaction export
+#   GET  /copilot/users/{id}/onlineMeetings/{id}/aiInsights                    meeting AI insights
+#   GET  /copilot/admin/catalog/packages             agents catalog
+# Answers come from the async `answer` step: the configured LLM (Ollama by default, opt-in; awaited with the store
+# released, never blocking) or a deterministic extractive fallback. `complete` is the raw chat-completion step.
+permissions:
+  # Retrieval API: delegated only; SharePoint/OneDrive need BOTH Files.Read.All and Sites.Read.All (checked by the
+  # requireRetrievalPermissions program), connectors need ExternalItem.Read.All.
+  copilotRetrieval:
+    deny: { code: Forbidden, message: "Access denied: the token lacks a permission required by the Microsoft 365 Copilot Retrieval API." }
+    read:
+      self: [Files.Read.All, Files.ReadWrite.All, Sites.Read.All, Sites.ReadWrite.All, ExternalItem.Read.All]
+      other: [Files.Read.All, Files.ReadWrite.All, Sites.Read.All, Sites.ReadWrite.All, ExternalItem.Read.All]
+    write:
+      self: [Files.Read.All, Files.ReadWrite.All, Sites.Read.All, Sites.ReadWrite.All, ExternalItem.Read.All]
+      other: [Files.Read.All, Files.ReadWrite.All, Sites.Read.All, Sites.ReadWrite.All, ExternalItem.Read.All]
+  # Chat API: delegated only, and ALL seven permissions are required (requireChatPermissions).
+  copilotChat:
+    deny: { code: Forbidden, message: "Access denied: the token lacks a permission required by the Microsoft 365 Copilot Chat API." }
+    read:
+      self: [Sites.Read.All, Mail.Read, People.Read.All, OnlineMeetingTranscript.Read.All, Chat.Read, ChannelMessage.Read.All, ExternalItem.Read.All]
+      other: [Sites.Read.All, Mail.Read, People.Read.All, OnlineMeetingTranscript.Read.All, Chat.Read, ChannelMessage.Read.All, ExternalItem.Read.All]
+    write:
+      self: [Sites.Read.All, Mail.Read, People.Read.All, OnlineMeetingTranscript.Read.All, Chat.Read, ChannelMessage.Read.All, ExternalItem.Read.All]
+      other: [Sites.Read.All, Mail.Read, People.Read.All, OnlineMeetingTranscript.Read.All, Chat.Read, ChannelMessage.Read.All, ExternalItem.Read.All]
+  # Interaction export: application permission only (v1.0: delegated not supported).
+  copilotInteractions:
+    read:
+      app: [AiEnterpriseInteraction.Read.All]
+  copilotInsights:
+    read:
+      self: [OnlineMeetingAiInsight.Read.All]
+      other: [OnlineMeetingAiInsight.Read.All]
+      app: [OnlineMeetingAiInsight.Read.All]
+  # Package management: list/get with Read.All or ReadWrite.All; block/unblock/update need ReadWrite.All.
+  copilotAdmin:
+    read:
+      self: [CopilotPackages.Read.All, CopilotPackages.ReadWrite.All]
+      other: [CopilotPackages.Read.All, CopilotPackages.ReadWrite.All]
+      app: [CopilotPackages.Read.All, CopilotPackages.ReadWrite.All]
+    write:
+      self: [CopilotPackages.ReadWrite.All]
+      other: [CopilotPackages.ReadWrite.All]
+      app: [CopilotPackages.ReadWrite.All]
+
+copilot:
+  llm:
+    # Opt-in (also GRAPHSIM_LLM_ENABLED=1). Dev Proxy users typically point this at Ollama's OpenAI endpoint.
+    enabled: false
+    endpoint: http://localhost:11434/v1/chat/completions
+    model: llama3.2
+    temperature: 0.2
+    timeoutSeconds: 120
+
+types:
+  copilotConversation:
+    odataType: '#microsoft.graph.copilotConversation'
+    open: true
+    properties:
+      id: string readOnly
+      createdDateTime: datetime readOnly
+      displayName: string
+      status: string readOnly
+      turnCount: integer readOnly
+    defaults:
+      createdDateTime: ${now()}
+      displayName: ''
+      status: active
+      turnCount: 0
+      _ownerId: ${caller.oid}
+      _messages: []
+
+  aiInteraction:
+    odataType: '#microsoft.graph.aiInteraction'
+    open: true
+
+  copilotPackage:
+    odataType: '#microsoft.graph.copilotPackage'
+    open: true
+    properties:
+      id: string readOnly
+      displayName: string
+      type: string
+      shortDescription: string
+      isBlocked: boolean
+      supportedHosts: array
+      publisher: string
+
+programs:
+  # Retrieval API pool by dataSource, security-trimmed to the caller (`ds` = sharePoint | oneDriveBusiness | externalItem).
+  retrievalPool:
+    - if: "ds eq 'oneDriveBusiness'"
+      then: "run(visibleFiles) | let(pool=flatten(filter(personal, 'x.root eq null'), shared))"
+    - if: "ds eq 'sharePoint'"
+      then: "run(visibleFiles) | let(pool=flatten(groupFiles, siteFiles))"
+    - if: "ds eq 'externalItem'"
+      then:
+        # dataSourceConfiguration.externalItem.connections[].connectionId scopes the connectors (default: all).
+        - "let(contentSources=mapitems(coalesce(body.dataSourceConfiguration.externalItem.connections, array()), 'concat(''/external/connections/'', x.connectionId)'))"
+        - "let(types=array('externalItem')) | run(searchPool)"
+
+  # Retrieval API: SharePoint/OneDrive need both Files.Read.All and Sites.Read.All; connectors ExternalItem.Read.All.
+  requireRetrievalPermissions:
+    - "let(scopes=caller.scopes)"
+    - validate: "caller.isSystem eq true or ds eq 'externalItem' or ((contains(scopes, 'Files.Read.All') or contains(scopes, 'Files.ReadWrite.All')) and (contains(scopes, 'Sites.Read.All') or contains(scopes, 'Sites.ReadWrite.All')))"
+      status: 403
+      code: Forbidden
+      message: "Retrieving SharePoint and OneDrive content requires both Files.Read.All and Sites.Read.All."
+    - validate: "caller.isSystem eq true or ds ne 'externalItem' or contains(scopes, 'ExternalItem.Read.All') or contains(scopes, 'ExternalItem.ReadWrite.All')"
+      status: 403
+      code: Forbidden
+      message: "Retrieving Copilot connector content requires ExternalItem.Read.All."
+    - run: requireCopilotLicense
+
+  # Licensing: the Copilot APIs serve a user who holds a Microsoft 365 Copilot licence, i.e. whose assignedPlans carry
+  # the service plan settings.copilot.licensePlan. Everyone else gets the service's 403. Application callers (the
+  # interaction export) are not users and need none. Not modelled: pay-as-you-go consumption, which opens the
+  # Retrieval API's tenant-level sources (SharePoint, connectors) to users without the licence.
+  requireCopilotLicense:
+    - "let(licensee=get(concat('/users/', coalesce(caller.oid, '-'))))"
+    - validate: "settings.copilot.licensePlan eq null or caller.isSystem eq true or caller.isAppOnly eq true or count(filter(coalesce(licensee.assignedPlans, array()), 'x.servicePlanId eq settings.copilot.licensePlan and x.capabilityStatus eq ''Enabled''')) gt 0"
+      status: 403
+      code: Forbidden
+      message: "Authorization Failed - User does not have valid license"
+
+  # Chat API: every one of the seven delegated permissions is required.
+  requireChatPermissions:
+    - "let(chatScopes=array('Sites.Read.All', 'Mail.Read', 'People.Read.All', 'OnlineMeetingTranscript.Read.All', 'Chat.Read', 'ChannelMessage.Read.All', 'ExternalItem.Read.All'))"
+    - "let(missingScopes=filter(chatScopes, 'not(contains(caller.scopes, x))'))"
+    - validate: "caller.isSystem eq true or count(missingScopes) eq 0"
+      status: 403
+      code: Forbidden
+      message: "${concat('The Microsoft 365 Copilot Chat API requires all of these permissions; missing: ', join(missingScopes, ', '), '.')}"
+    - run: requireCopilotLicense
+
+  # KQL filterExpression that does not parse is ignored (the query runs as if there were none), like the service.
+  kqlOrNothing:
+    - "let(fe=coalesce(filterExpression, ''))"
+    - "let(quoteCount=length(fe) sub length(replace(fe, '\"', '')), openCount=length(fe) sub length(replace(fe, '(', '')), closeCount=length(fe) sub length(replace(fe, ')', '')))"
+    - "let(kqlValid=quoteCount mod 2 eq 0 and openCount eq closeCount and not(matches(fe, '(:|>=|<=|<>|>|<|=)\\s*$')) and not(matches(fe, '^\\s*(AND|OR)\\b|\\b(AND|OR|NOT)\\s*$')))"
+    - "let(effectiveFilter=iif(kqlValid, fe, ''))"
+
+  # Grounded answer for `prompt` over the caller's M365 data (files, mail, meetings, chats, connectors), plus the
+  # caller-supplied additionalContext texts and contextualResources files (Chat API).
+  copilotChat:
+    - run: requireCopilotLicense
+    - "let(types=array('driveItem', 'message', 'event', 'chatMessage', 'externalItem')) | let(q=prompt) | run(searchPool)"
+    - "let(ranked=take(filter(rank(pool, prompt, array('subject^3', 'name^3', 'title^2', 'body', '_content', 'description', 'content.value'), 25), 'x._score ge 0.3'), 6))"
+    - "let(contextUris=select(coalesce(contextFiles, array()), 'uri'))"
+    - "let(pinned=filter(pool, 'contains(contextUris, x.webUrl)'))"
+    - "let(extraContext=mapitems(coalesce(additionalContext, array()), 'object(''name'', ''Additional context'', ''_content'', x.text)'))"
+    - "let(ranked=flatten(extraContext, pinned, filter(ranked, 'not(contains(contextUris, x.webUrl))')))"
+    - "answer(prompt=prompt, hits=ranked, fields=array('subject', 'name', 'body', '_content', 'description', 'content.value'), as='reply')"
+    - "let(attributions=mapitems(filter(ranked, 'x.id ne null'), 'object(''attributionType'', ''citation'', ''providerDisplayName'', coalesce(x.name, x.subject, x.title, x.properties.title, x.id), ''attributionSource'', ''grounding'', ''seeMoreWebUrl'', coalesce(x.webUrl, x.webLink, x.properties.url, ''''))'))"
+    - "let(interactionSession=coalesce(conversationId, newid('guid')))"
+    # Every turn is recorded for the interaction export API (prompt + response).
+    - "create(in='/copilot/interactions', value=object('sessionId', interactionSession, 'requestId', newid('guid'), 'appClass', appClass, 'interactionType', 'userPrompt', 'conversationType', 'bizchat', 'createdDateTime', now(), 'locale', 'en-us', 'body', object('contentType', 'text', 'content', prompt), 'from', object('user', object('id', caller.oid, 'displayName', caller.name)), 'attachments', array(), 'links', array(), 'mentions', array(), 'contexts', array(), '_userId', caller.oid), trusted=true)"
+    - "create(in='/copilot/interactions', value=object('sessionId', interactionSession, 'requestId', newid('guid'), 'appClass', appClass, 'interactionType', 'aiResponse', 'conversationType', 'bizchat', 'createdDateTime', now(), 'locale', 'en-us', 'body', object('contentType', 'text', 'content', reply.text), 'from', object('application', object('id', 'Copilot', 'displayName', 'Microsoft 365 Chat')), 'attachments', array(), 'links', mapitems(filter(ranked, 'x.id ne null'), 'object(''linkUrl'', coalesce(x.webUrl, x.webLink, x.properties.url, ''''), ''displayName'', coalesce(x.name, x.subject, x.properties.title, ''''))'), 'mentions', array(), 'contexts', array(), '_userId', caller.oid), trusted=true)"
+
+  # Chat API turn on conversation `item`: run copilotChat, append request/response messages, bump turnCount.
+  conversationTurn:
+    - validate: "item._ownerId eq caller.oid or caller.isSystem eq true"
+      status: 404
+      code: NotFound
+      message: "Conversation not found."
+    - validate: "body.message.text ne null and length(body.message.text) gt 0"
+      status: 400
+      code: BadRequest
+      message: "message.text is required."
+    - "let(prompt=body.message.text, conversationId=item.id, appClass=coalesce(appClassOverride, 'IPM.SkypeTeams.Message.Copilot.BizChat'), additionalContext=body.additionalContext, contextFiles=body.contextualResources.files) | run(copilotChat)"
+    - "let(requestMessage=object('@odata.type', '#microsoft.graph.copilotConversationRequestMessage', 'id', newid('guid'), 'text', prompt, 'createdDateTime', now()))"
+    - "let(responseMessage=object('@odata.type', '#microsoft.graph.copilotConversationResponseMessage', 'id', newid('guid'), 'text', reply.text, 'createdDateTime', now(), 'adaptiveCards', array(), 'attributions', attributions, 'sensitivityLabel', object('sensitivityLabelId', null, 'displayName', null, 'tooltip', null, 'priority', null, 'color', null, 'isEncrypted', null)))"
+    - "update(entity=item, set=object('turnCount', item.turnCount add 1, 'displayName', iif(item.displayName eq '', substring(prompt, 0, iif(length(prompt) gt 40, 40, length(prompt))), item.displayName), '_messages', flatten(coalesce(item._messages, array()), array(requestMessage, responseMessage))), as='updated')"
+    - "let(turn=object('@odata.type', '#microsoft.graph.copilotConversation', 'id', item.id, 'createdDateTime', item.createdDateTime, 'displayName', updated.displayName, 'status', 'active', 'turnCount', updated.turnCount, 'messages', array(requestMessage, responseMessage)))"
+
+services:
+  graph:
+    resources:
+      users:
+        children:
+          interactionHistory:
+            permissions: copilotInteractions
+            children:
+              getAllEnterpriseInteractions:
+                function:
+                  steps: "return(filter(query('/copilot/interactions'), 'x._userId eq owner.id'))"
+          onlineMeetings:
+            children:
+              aiInsights:
+                permissions: copilotInsights
+                function:
+                  steps:
+                    - run: requireCopilotLicense
+                    - "let(transcript=join(select(query(concat('/users/', owner.id, '/onlineMeetings/', item.id, '/transcripts')), 'content'), ' '))"
+                    - "let(transcriptItem=object('_content', transcript))"
+                    - "return(array(object('id', hash(item.id), 'callId', hash(item.id, 'call'), 'contentCorrelationId', hash(item.id, 'content'), 'createdDateTime', now(), 'endDateTime', item.endDateTime, 'meetingNotes', mapitems(extracts(transcriptItem, coalesce(item.subject, 'meeting'), array('_content'), 5), 'object(''title'', substring(x.text, 0, iif(length(x.text) gt 60, 60, length(x.text))), ''text'', x.text, ''subpoints'', array())'), 'actionItems', mapitems(extracts(transcriptItem, 'will follow up action todo send prepare', array('_content'), 5), 'object(''title'', ''Follow-up'', ''text'', x.text, ''ownerDisplayName'', null)'), 'viewpoint', object('mentionEvents', array()))))"
+      copilot:
+        children:
+          retrieval:
+            permissions: copilotRetrieval
+            action:
+              access: read
+              status: 200
+              steps:
+                - validate: "body.queryString ne null and length(trim(body.queryString)) gt 0"
+                  status: 400
+                  code: BadRequest
+                  message: "queryString is required."
+                - validate: "length(body.queryString) le 1500"
+                  status: 400
+                  code: BadRequest
+                  message: "queryString cannot exceed 1500 characters."
+                - validate: "body.dataSource eq 'sharePoint' or body.dataSource eq 'oneDriveBusiness' or body.dataSource eq 'externalItem'"
+                  status: 400
+                  code: BadRequest
+                  message: "dataSource must be one of: sharePoint, oneDriveBusiness, externalItem."
+                - validate: "body.maximumNumberOfResults eq null or (body.maximumNumberOfResults ge 1 and body.maximumNumberOfResults le 25)"
+                  status: 400
+                  code: BadRequest
+                  message: "maximumNumberOfResults must be between 1 and 25."
+                - "let(ds=body.dataSource, q=body.queryString, filterExpression=body.filterExpression)"
+                - run: requireRetrievalPermissions
+                - run: retrievalPool
+                - run: kqlOrNothing
+                - "let(kqlMap=object('Author', 'createdBy.user.displayName', 'FileExtension', '_extension', 'FileType', '_extension', 'Filename', 'name', 'Title', 'name', 'Path', 'webUrl', 'LastModifiedTime', 'lastModifiedDateTime', 'ModifiedBy', 'lastModifiedBy.user.displayName', 'SiteID', 'parentReference.siteId', 'InformationProtectionLabelId', 'sensitivityLabel.id'))"
+                - "let(filtered=filter(pool, 'kql(x, effectiveFilter, kqlMap)'))"
+                - "let(ranked=filter(rank(filtered, q, array('name^3', 'title^3', 'description', '_content', 'content.value', 'properties'), coalesce(body.maximumNumberOfResults, 25)), 'count(extracts(x, q, array(''_content'', ''content.value'', ''description'', ''name'', ''properties.title''), 3)) gt 0'))"
+                - "let(metadataNames=coalesce(body.resourceMetadata, array()))"
+                # resourceMetadata: only the requested retrievable fields (none by default).
+                - "return(object('retrievalHits', mapitems(ranked, 'object(''webUrl'', coalesce(x.webUrl, x.properties.url, ''''), ''extracts'', extracts(x, q, array(''_content'', ''content.value'', ''description'', ''name'', ''properties.title''), 3), ''resourceType'', iif(ds eq ''externalItem'', ''externalItem'', ''listItem''), ''resourceMetadata'', merge(iif(contains(metadataNames, ''title''), object(''title'', coalesce(x.properties.title, x.name)), object()), iif(contains(metadataNames, ''author''), object(''author'', coalesce(x.createdBy.user.displayName, x.properties.author)), object()), iif(contains(metadataNames, ''lastModifiedDateTime''), object(''lastModifiedDateTime'', x.lastModifiedDateTime), object())), ''sensitivityLabel'', x.sensitivityLabel)')))"
+
+          conversations:
+            collection: copilotConversation
+            permissions: copilotChat
+            hooks:
+              beforeCreate:
+                - run: requireChatPermissions
+            children:
+              chat:
+                action:
+                  access: write
+                  status: 200
+                  steps:
+                    - run: requireChatPermissions
+                    - validate: "body.locationHint.timeZone ne null"
+                      status: 400
+                      code: BadRequest
+                      message: "locationHint (with timeZone) is required."
+                    - "run(conversationTurn) | return(turn)"
+              chatOverStream:
+                action:
+                  access: write
+                  status: 200
+                  steps:
+                    - run: requireChatPermissions
+                    - validate: "body.locationHint.timeZone ne null"
+                      status: 400
+                      code: BadRequest
+                      message: "locationHint (with timeZone) is required."
+                    - "run(conversationTurn) | respond(status=200, contentType='text/event-stream', body=concat('event: message', '\n', 'data: ', tojson(turn), '\n\n'))"
+
+          # /copilot/users/{id}/... is the user's Copilot view: aliased onto /users so it shares state.
+          users:
+            alias: /users
+
+          interactions:
+            collection: aiInteraction
+            permissions: copilotInteractions
+            deny: [POST, PATCH, DELETE]
+
+          admin:
+            permissions: copilotAdmin
+            children:
+              catalog:
+                children:
+                  packages:
+                    collection: copilotPackage
+                    deny: [POST, DELETE]
+                    children:
+                      block:
+                        action: { access: write, status: 204, steps: "update(entity=item, set=object('isBlocked', true, 'lastModifiedDateTime', now()))" }
+                      unblock:
+                        action: { access: write, status: 204, steps: "update(entity=item, set=object('isBlocked', false, 'lastModifiedDateTime', now()))" }

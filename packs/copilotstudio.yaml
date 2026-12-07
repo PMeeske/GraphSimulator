@@ -1,0 +1,300 @@
+# Copilot Studio: the conversation API of published agents, as the Microsoft 365 Agents SDK's Copilot Studio client
+# uses it (host https://{environment}.environment.api.powerplatform.com, token audience https://api.powerplatform.com,
+# delegated scope CopilotStudio.Copilots.Invoke). Contract and sources: .tools/specs/copilot-studio-runtime.md.
+#   GET  /copilotstudio/agents/{schema}/conversation-endpoints                              discovery
+#   POST /copilotstudio/dataverse-backed/authenticated/bots/{schema}/conversations          start (server-sent events)
+#   POST …/conversations/{conversationId}   { activity }                                    one turn (server-sent events)
+# The agent is the Dataverse bot with that schema name in the environment's organization, once it is published
+# (PvaPublish): instructions from bots.configuration, tools from its botcomponents:
+#   McpTool                             the tools of an MCP server behind a custom connector (tools/list, tools/call)
+#   TaskDialog + InvokeFlowTaskAction   a cloud flow (workflows.clientdata), run by the `flow` step
+#   ConnectorTool                       one operation of a first-party connector (rtConnectorOperation, powerapps.yaml)
+# Tools run with the invoking user's own connection (authMode Invoker). Which tool to use is the model's decision
+# (`orchestrate` step, copilot.llm). Without a model the agent says so; `/call <tool> <json>` runs one tool directly.
+settings:
+  copilotStudio:
+    # A Wait in a cloud flow lasts this fraction of its interval (1 = real time); limits such as an Until timeout are
+    # measured in flow time either way. Tests lower it so a 90 s wait for a PC that is off takes a moment.
+    flowTimeScale: 1
+    maxOrchestrationSteps: 8
+    # Inputs of first-party connector operations that agents use as tools (name: description).
+    connectorOperations:
+      shared_onedriveforbusiness:
+        CreateFile: { folderPath: "Folder path, for example /SampleBridge/rpc/requests", name: "File name", body: "File content" }
+        GetFileContentByPath: { path: "File path" }
+        GetFileMetadataByPath: { path: "File path" }
+        GetFileContent: { id: "File id" }
+        GetFileMetadata: { id: "File id" }
+        DeleteFile: { id: "File id" }
+
+types:
+  csAgent:
+    open: true
+    key: schemaname
+  csConversation:
+    open: true
+    key: id
+
+programs:
+  # Extends packs/dataverse.yaml (lists of one program concatenate): publishing a bot makes it reachable under the
+  # environment's Copilot Studio host. {environment id, lower case, no dashes}: all but the last two characters, a dot,
+  # the last two (Agents SDK: PowerPlatformEnvironment.getEnvironmentEndpoint, production cloud).
+  dvPublishBot:
+    - "let(csEnvKey=tolower(replace(env.name, '-', '')))"
+    - "let(csHost=concat(substring(csEnvKey, 0, length(csEnvKey) sub 2), '.', substring(csEnvKey, length(csEnvKey) sub 2), '.environment.api.powerplatform.com'))"
+    - "let(csKnown=get(concat('copilotstudio@', csHost, ':/agents/', bot.schemaname)))"
+    - if: "csKnown eq null"
+      then: "create(in=concat('copilotstudio@', csHost, ':/agents'), value=object('schemaname', bot.schemaname, 'botid', bot.botid, 'orgHost', orgHost, 'environmentId', env.name, 'publishedon', now()))"
+      else: "update(entity=csKnown, set=object('botid', bot.botid, 'orgHost', orgHost, 'environmentId', env.name, 'publishedon', now()))"
+
+  # The published agent this request is for: agentRef, dv (the organization's store), bot; 403 / 404 otherwise.
+  csAgent:
+    - validate: "caller.isSystem eq true or contains(caller.scopes, 'CopilotStudio.Copilots.Invoke')"
+      status: 403
+      code: Forbidden
+      message: "The token lacks the delegated permission CopilotStudio.Copilots.Invoke of the Power Platform API."
+    - "let(agentRef=get(concat('/agents/', agentSchema)), bot=null, dv=null)"
+    - if: "agentRef ne null"
+      then: "let(dv=concat('dataverse@', agentRef.orgHost, ':')) | let(bot=get(concat(dv, '/bots/', agentRef.botid)))"
+    - validate: "bot ne null and bot.publishedon ne null"
+      status: 404
+      code: BotNotFound
+      message: "${concat('No published agent with the schema name ''', agentSchema, ''' exists in this environment.')}"
+    # Who may talk to it: everyone (accesscontrolpolicy 0 Any, 3 Any multitenant), else the owner and the people it
+    # was shared with (GrantAccess). Security-group membership (policy 2 with groups) is not modelled.
+    - "let(csMe=guid('systemuser', agentRef.orgHost, caller.oid), csPolicy=tostring(coalesce(bot.accesscontrolpolicy, 0)))"
+    - validate: "caller.isSystem eq true or csPolicy eq '0' or csPolicy eq '3' or bot._ownerid_value eq csMe or count(filter(coalesce(bot._sharedWith, array()), 'x.id eq csMe')) gt 0"
+      status: 403
+      code: Forbidden
+      message: "You do not have access to this agent. Ask its owner to share it with you."
+    - "let(csConfig=parsejson(coalesce(bot.configuration, '')))"
+    - "let(agentInstructions=join(mapitems(coalesce(csConfig.agentSettings.instructions.segments, array()), 'tostring(x.value)'), ''))"
+
+  # The invoking user's connection for a connection reference of the agent. In: crName (logical name), apiId
+  # (fallback when the reference is gone). Out: conn (null when the user has none that is signed in), connApi, connApiName.
+  csConnection:
+    - "let(csRef=first(filter(query(concat(dv, '/connectionreferences')), 'x.connectionreferencelogicalname eq crName')))"
+    - "let(connApiName=last(split(coalesce(csRef.connectorid, apiId, ''), '/')))"
+    - "let(connApi=get(concat('powerapps:/providers/Microsoft.PowerApps/apis/', coalesce(connApiName, '-'))))"
+    - "let(csMine=filter(query('powerapps:/providers/Microsoft.PowerApps/connections'), 'x._api eq connApiName and x._owner eq caller.oid and x._env eq agentRef.environmentId and first(x.properties.statuses).status eq ''Connected'''))"
+    - "let(conn=coalesce(first(filter(csMine, 'x.name eq csRef.connectionid')), first(csMine)))"
+
+  # One JSON-RPC call to the MCP server behind a custom connector, through the connector runtime (the connection's
+  # key never leaves it). In: conn, connApi, rpcMethod, rpcParams. Out: rpc (the JSON-RPC answer, null when there is none), rpcStatus.
+  csMcp:
+    - request:
+        method: POST
+        url: "${concat(connApi.properties.primaryRuntimeUrl, '/', conn.name, '/mcp')}"
+        body: "${object('jsonrpc', '2.0', 'id', 1, 'method', rpcMethod, 'params', coalesce(rpcParams, object()))}"
+        headers: { Accept: "application/json, text/event-stream", Content-Type: application/json }
+        failOnError: false
+      as: csMcpAnswer
+    - "let(rpcStatus=csMcpAnswer.status, csMcpText=coalesce(csMcpAnswer.text, ''))"
+    - "let(csMcpData=first(filter(lines(csMcpText), 'startswith(x, ''data:'')')))"
+    - "let(rpc=parsejson(iif(csMcpData eq null, csMcpText, trim(replace(coalesce(csMcpData, ''), 'data:', '')))))"
+
+  # The agent's tools: `tools` for the model ({ name, description, parameters }) and `toolIndex` (name → how to run it).
+  csTools:
+    - "let(tools=array(), toolIndex=object())"
+    - foreach: "sortby(filter(query(concat(dv, '/botcomponents')), 'x._parentbotid_value eq bot.botid and coalesce(x.statecode, 0) eq 0'), 'schemaname', 'asc')"
+      as: comp
+      do:
+        - "let(def=parseyaml(coalesce(comp.data, '')))"
+        - "let(label=coalesce(def.modelDisplayName, comp.name, comp.schemaname))"
+        - "let(tname=replace(replace(replace(replace(replace(label, ' ', '_'), '.', '_'), '/', '_'), '(', ''), ')', ''))"
+        - if: "def.kind eq 'TaskDialog' and def.action.kind eq 'InvokeFlowTaskAction'"
+          then:
+            - "let(props=object())"
+            - foreach: "coalesce(def.inputs, array())"
+              as: inp
+              do: "assign(props=merge(props, object(inp.propertyName, object('type', 'string', 'description', coalesce(inp.description, '')))))"
+            - "assign(tools=append(tools, object('name', tname, 'description', coalesce(def.modelDescription, comp.description, ''), 'parameters', object('type', 'object', 'properties', props))))"
+            - "assign(toolIndex=merge(toolIndex, object(tname, object('kind', 'flow', 'label', label, 'component', comp.schemaname, 'flowId', def.action.flowId))))"
+        - if: "def.kind eq 'ConnectorTool'"
+          then:
+            - "let(opApiName=last(split(coalesce(def.connectorId, ''), '/')))"
+            - "let(opInputs=coalesce(prop(coalesce(prop(settings.copilotStudio.connectorOperations, opApiName), object()), def.operationId), object()), props=object())"
+            - foreach: "keys(opInputs)"
+              as: pname
+              do: "assign(props=merge(props, object(pname, object('type', 'string', 'description', prop(opInputs, pname)))))"
+            - "assign(tools=append(tools, object('name', tname, 'description', coalesce(comp.description, label), 'parameters', object('type', 'object', 'properties', props))))"
+            - "assign(toolIndex=merge(toolIndex, object(tname, object('kind', 'connector', 'label', label, 'component', comp.schemaname, 'apiId', def.connectorId, 'operationId', def.operationId, 'connectionReference', def.connectionReference))))"
+        - if: "def.kind eq 'McpTool'"
+          then:
+            - "let(crName=def.connectionReference, apiId=def.connectorId) | run(csConnection)"
+            - if: "conn ne null and connApi ne null"
+              then:
+                - "let(rpcMethod='tools/list', rpcParams=object()) | run(csMcp)"
+                - foreach: "coalesce(rpc.result.tools, array())"
+                  as: mcpTool
+                  do:
+                    - "assign(tools=append(tools, object('name', mcpTool.name, 'description', coalesce(mcpTool.description, ''), 'parameters', coalesce(mcpTool.inputSchema, object('type', 'object', 'properties', object())))))"
+                    - "assign(toolIndex=merge(toolIndex, object(mcpTool.name, object('kind', 'mcp', 'label', mcpTool.name, 'component', comp.schemaname, 'connectionReference', def.connectionReference, 'apiId', def.connectorId))))"
+              else:
+                # Not connected: the tool exists, and using it asks the user to connect (csCallTool).
+                - "assign(tools=append(tools, object('name', tname, 'description', coalesce(comp.description, label), 'parameters', object('type', 'object', 'properties', object()))))"
+                - "assign(toolIndex=merge(toolIndex, object(tname, object('kind', 'mcp', 'label', label, 'component', comp.schemaname, 'connectionReference', def.connectionReference, 'apiId', def.connectorId))))"
+
+  # Runs one tool. In: call { id, name, arguments }. Out: toolResult; appends a plan step to `trace`; sets
+  # needConnection when the user has no signed-in connection for the tool's connector.
+  csCallTool:
+    - "let(entry=prop(toolIndex, call.name), toolResult=null, flowSummary=null)"
+    - if: "entry eq null"
+      then: "let(toolResult=object('error', object('code', 'ToolNotFound', 'message', concat('The agent has no tool named ''', call.name, '''.'))))"
+    - if: "entry.kind eq 'mcp'"
+      then:
+        - "let(crName=entry.connectionReference, apiId=entry.apiId) | run(csConnection)"
+        - if: "conn eq null or connApi eq null"
+          then: "assign(needConnection=coalesce(connApi.properties.displayName, connApiName), needConnectionApi=connApiName) | let(toolResult=object('error', object('code', 'ConnectionRequired', 'message', 'The user has no signed-in connection for this tool.')))"
+          else:
+            - "let(rpcMethod='tools/call', rpcParams=object('name', call.name, 'arguments', coalesce(call.arguments, object()))) | run(csMcp)"
+            - "let(mcpText=join(mapitems(filter(coalesce(rpc.result.content, array()), 'x.type eq ''text'''), 'x.text'), '\n'))"
+            - if: "rpc eq null"
+              then: "let(toolResult=object('error', object('code', 'ConnectorRequestFailure', 'message', concat('The connector answered HTTP ', tostring(rpcStatus), '.'))))"
+            - if: "rpc ne null and rpc.error ne null"
+              then: "let(toolResult=object('error', rpc.error))"
+            - if: "rpc ne null and rpc.error eq null"
+              then: "let(toolResult=coalesce(rpc.result.structuredContent, parsejson(mcpText), mcpText)) | let(toolResult=iif(rpc.result.isError eq true, object('error', object('code', 'ToolError', 'message', mcpText)), toolResult))"
+    - if: "entry.kind eq 'flow'"
+      then:
+        - "let(wf=get(concat(dv, '/workflows/', coalesce(entry.flowId, '-'))))"
+        - if: "wf eq null or wf.statecode ne 1"
+          then: "let(toolResult=object('error', object('code', 'FlowActionBadRequest', 'message', iif(wf eq null, 'The flow of this action does not exist.', 'The flow of this action is turned off.'))))"
+          else:
+            - "let(flowRefs=coalesce(parsejson(coalesce(wf.clientdata, '')).properties.connectionReferences, object()))"
+            - "let(flowRef=prop(flowRefs, first(keys(flowRefs))))"
+            - "let(crName=flowRef.connection.connectionReferenceLogicalName, apiId=flowRef.api.name) | run(csConnection)"
+            - if: "flowRef ne null and conn eq null"
+              then: "assign(needConnection=coalesce(connApi.properties.displayName, connApiName), needConnectionApi=connApiName) | let(toolResult=object('error', object('code', 'ConnectionRequired', 'message', 'The user has no signed-in connection for this flow.')))"
+              else:
+                # The invoker's connection travels in the trigger's X-MS-APIM-Tokens header, as Copilot Studio passes it.
+                - "let(flowTokens=base64(tojson(object('$ConnectionKey', iif(conn eq null, '', concat('Key ', base64(coalesce(conn.name, ''))))))))"
+                - flow:
+                    definition: "${wf.clientdata}"
+                    triggerBody: "${coalesce(call.arguments, object())}"
+                    triggerHeaders: "${object('X-MS-APIM-Tokens', flowTokens)}"
+                    timeScale: "${settings.copilotStudio.flowTimeScale}"
+                  do:
+                    - run: rtConnectorOperation
+                  as: flowRun
+                - "let(flowSummary=object('name', wf.name, 'status', flowRun.status, 'waitedSeconds', flowRun.waitedSeconds, 'error', flowRun.error))"
+                - "let(toolResult=iif(flowRun.response ne null and flowRun.response.statusCode lt 400, flowRun.response.body, object('error', object('code', 'FlowActionException', 'message', coalesce(flowRun.error.message, 'The flow did not answer.')))))"
+    - if: "entry.kind eq 'connector'"
+      then:
+        - "let(crName=entry.connectionReference, apiId=entry.apiId) | run(csConnection)"
+        - if: "conn eq null"
+          then: "assign(needConnection=coalesce(connApi.properties.displayName, connApiName), needConnectionApi=connApiName) | let(toolResult=object('error', object('code', 'ConnectionRequired', 'message', 'The user has no signed-in connection for this tool.')))"
+          else:
+            - "let(action=object('name', call.name, 'operationId', entry.operationId, 'apiId', entry.apiId, 'parameters', coalesce(call.arguments, object()), 'authentication', object('type', 'Raw', 'value', concat('Key ', base64(conn.name)))), actionResult=null)"
+            - run: rtConnectorOperation
+            - "let(toolResult=iif(actionResult eq null, object('error', object('code', 'NotImplemented', 'message', concat('The simulator does not run the operation ', coalesce(entry.operationId, '?'), ' of ', coalesce(entry.apiId, '?'), '.'))), iif(actionResult.statusCode lt 400, coalesce(actionResult.body, object('statusCode', actionResult.statusCode)), object('error', coalesce(actionResult.body, object('statusCode', actionResult.statusCode))))))"
+    - "assign(trace=append(trace, object('tool', call.name, 'label', coalesce(entry.label, call.name), 'kind', coalesce(entry.kind, 'unknown'), 'component', entry.component, 'arguments', coalesce(call.arguments, object()), 'observation', toolResult, 'flow', flowSummary, 'state', iif(toolResult.error ne null, 'failed', 'completed'))))"
+
+  # `/call <tool> <json>`: one tool, no model. Sets replyText.
+  csDirectCall:
+    - "let(directRest=trim(substring(userText, 5)))"
+    - "let(directName=coalesce(first(split(directRest, ' ')), ''))"
+    - "let(directArgs=parsejson(trim(substring(directRest, length(directName)))))"
+    - if: "prop(toolIndex, directName) eq null"
+      then: "let(replyText=concat('This agent has no tool named `', directName, '`. Its tools: ', join(mapitems(tools, 'concat(''`'', x.name, ''`'')'), ', '), '.'))"
+      else:
+        - "let(call=object('id', newid(), 'name', directName, 'arguments', coalesce(directArgs, object())))"
+        - run: csCallTool
+        - "let(replyText=concat('```json\n', tojson(toolResult), '\n```'))"
+
+  # One turn decided by the model. Sets replyText, turnFinish and turnModel.
+  csModelTurn:
+    - orchestrate:
+        instructions: "${agentInstructions}"
+        tools: "${tools}"
+        messages: "${append(coalesce(conv._messages, array()), object('role', 'user', 'content', userText))}"
+        maxSteps: "${settings.copilotStudio.maxOrchestrationSteps}"
+      do:
+        - run: csCallTool
+      as: turn
+    - "let(turnFinish=turn.finish, turnModel=turn.model)"
+    - if: "turn.finish eq 'stop'"
+      then: "let(replyText=turn.text)"
+    - if: "turn.finish eq 'no_model'"
+      then: "let(replyText=concat('This simulator has no language model configured (copilot.llm), so the agent cannot decide which tool to use. Run one tool directly with `/call <tool> <json arguments>`. Tools of this agent: ', join(mapitems(tools, 'concat(''`'', x.name, ''`'')'), ', '), '.'))"
+    - if: "turn.finish eq 'model_unavailable' or turn.finish eq 'max_steps'"
+      then: "let(replyText=concat('Sorry, something went wrong. Error code: ', iif(turn.finish eq 'max_steps', 'GenAIToolPlannerMaxStepsReached', 'OpenAIModelUnavailable'), '. Conversation Id: ', conversationId, '. Time (UTC): ', now('ms'), '.'))"
+
+services:
+  copilotstudio:
+    protocol: copilotstudio
+    hosts: ['*.environment.api.powerplatform.com']
+    audiences: ['https://api.powerplatform.com', '8578e004-a5c6-46e7-913e-12f58912df43']
+    partitionByHost: true
+    annotations: false
+    # State only (the protocol handler routes the API): published agents and conversations of this environment host.
+    resources:
+      agents:
+        collection: csAgent
+        keys: [schemaname]
+      conversations:
+        collection: csConversation
+        keys: [id]
+    operations:
+      discover:
+        steps:
+          - run: csAgent
+          - "let(csBase=concat('https://', environmentHost, '/copilotstudio/dataverse-backed/authenticated/bots/', agentSchema, '/conversations'))"
+          - "return(object('createConversation', concat(csBase, '?api-version=2022-03-01-preview'), 'executeTurn', concat(csBase, '/{conversationId}?api-version=2022-03-01-preview'), 'continueTurn', concat(csBase, '/{conversationId}/continue?api-version=2022-03-01-preview')))"
+      startConversation:
+        steps:
+          - run: csAgent
+          - "let(newConversation=newid())"
+          - "create(in='/conversations', value=object('id', newConversation, 'agentSchema', agentSchema, 'userId', caller.oid, 'createdDateTime', now(), '_messages', array()))"
+          # The agents this models have no Conversation Start topic, so nothing is said before the user speaks.
+          - "return(object('conversationId', newConversation, 'activities', array()))"
+      executeTurn:
+        steps:
+          - run: csAgent
+          - "let(conv=get(concat('/conversations/', conversationId)))"
+          - validate: "conv ne null and conv.userId eq caller.oid and conv.agentSchema eq agentSchema"
+            status: 404
+            code: ConversationNotFound
+            message: "The conversation does not exist or belongs to someone else."
+          - validate: "activity ne null"
+            status: 400
+            code: BadRequest
+            message: "The request needs an 'activity'."
+          - if: "coalesce(activity.type, 'message') ne 'message' or trim(coalesce(activity.text, '')) eq ''"
+            then: "return(object('conversationId', conversationId, 'activities', array()))"
+          - "let(userText=trim(activity.text), trace=array(), replyText=null, needConnection=null, needConnectionApi=null, turnFinish='direct', turnModel=null)"
+          - run: csTools
+          - if: "startswith(userText, '/call ')"
+            then:
+              - run: csDirectCall
+            else:
+              - run: csModelTurn
+          # A tool that needs the user's own connection stops the turn: Copilot Studio asks the user to connect.
+          - if: "needConnection ne null"
+            then: "let(replyText=concat('Before I can do that, you need to connect: ', needConnection, '. Open the connection manager, sign in to ', needConnection, ', then ask again.'))"
+          - "update(entity=conv, set=object('_messages', append(append(coalesce(conv._messages, array()), object('role', 'user', 'content', userText)), object('role', 'assistant', 'content', coalesce(replyText, '')))))"
+          - "let(csFrom=object('id', bot.botid, 'name', bot.name, 'role', 'bot'), csTo=object('id', caller.oid, 'role', 'user'), csConv=object('id', conversationId))"
+          # Plan steps as Copilot Studio reports them to a client that shows the activity of an agent
+          # (event activities; the value's shape is the simulator's own, see the spec).
+          - "let(csEvents=mapitems(trace, 'object(''type'', ''event'', ''id'', newid(), ''timestamp'', now(''ms''), ''name'', ''DynamicPlanStepFinished'', ''valueType'', ''DynamicPlanStepFinished'', ''from'', csFrom, ''recipient'', csTo, ''conversation'', csConv, ''replyToId'', activity.id, ''value'', x)'))"
+          - "let(csReply=object('type', 'message', 'id', newid(), 'timestamp', now('ms'), 'from', csFrom, 'recipient', csTo, 'conversation', csConv, 'replyToId', activity.id, 'textFormat', 'markdown', 'text', coalesce(replyText, ''), 'channelData', object('finish', turnFinish, 'model', turnModel, 'connectionRequired', needConnection, 'connectionApi', needConnectionApi, 'environmentId', agentRef.environmentId)))"
+          - "return(object('conversationId', conversationId, 'activities', append(csEvents, csReply)))"
+
+  # A cloud flow is checked when it is turned on (PATCH workflows({id}) { statecode: 1 }), as Power Automate validates
+  # the definition it is given: an expression that does not parse is refused. The error is what Dataverse hands on from
+  # the flow service (code 0x80060467 with the service's answer in the message; wording modelled, see the spec).
+  dataverse:
+    resources:
+      workflows:
+        hooks:
+          beforeUpdate:
+            - "let(flowProblems=flowerrors(coalesce(body.clientdata, item.clientdata)))"
+            - validate: "body.statecode ne 1 or coalesce(body.clientdata, item.clientdata) eq null or count(flowProblems) eq 0"
+              status: 400
+              code: "0x80060467"
+              message: "${concat('Flow client error returned with status code \"BadRequest\" and details \"', tojson(object('error', object('code', 'InvalidTemplate', 'message', first(flowProblems).message))), '\".')}"
+
+seed:
+  # The delegated permission clients ask for to talk to agents (Power Platform API app).
+  - "let(csApi=get('/servicePrincipals/f2c1b0a3-0000-4000-8000-0000000000b2'))"
+  - "update(entity=csApi, set=object('oauth2PermissionScopes', append(coalesce(csApi.oauth2PermissionScopes, array()), object('id', guid('ppapi', 'CopilotStudio.Copilots.Invoke'), 'value', 'CopilotStudio.Copilots.Invoke', 'type', 'User', 'isEnabled', true, 'adminConsentDisplayName', 'Invoke Copilots', 'adminConsentDescription', 'Allows the app to talk to Copilot Studio agents on behalf of the signed-in user.', 'userConsentDisplayName', 'Talk to agents', 'userConsentDescription', 'Allows the app to talk to Copilot Studio agents on your behalf.'))))"

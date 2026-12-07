@@ -1,0 +1,514 @@
+# Microsoft Graph: Outlook mail (folders, messages, attachments, send/reply/forward/move, inbox rules, Focused Inbox,
+# automatic replies, mailbox settings).
+permissions:
+  mail:
+    deny: { code: ErrorAccessDenied, message: Access is denied. Check credentials and try again. }
+    read:
+      self: [Mail.ReadBasic, Mail.Read, Mail.ReadWrite]
+      other: [Mail.ReadBasic.Shared, Mail.Read.Shared, Mail.ReadWrite.Shared]
+      app: [Mail.ReadBasic.All, Mail.ReadBasic, Mail.Read, Mail.ReadWrite]
+    write:
+      self: [Mail.ReadWrite]
+      other: [Mail.ReadWrite.Shared]
+      app: [Mail.ReadWrite]
+    send:
+      self: [Mail.Send]
+      other: [Mail.Send.Shared]
+      app: [Mail.Send]
+    # Mail.ReadBasic*: "read email except the body, bodyPreview, uniqueBody, attachments and extended properties"
+    # (permissions reference). Attachments are gated by mailContent below; the body properties are hidden here.
+    restrict:
+      - permissions: [Mail.ReadBasic, Mail.ReadBasic.Shared, Mail.ReadBasic.All]
+        omit: [body, bodyPreview, uniqueBody]
+  # Message content beyond the basic properties (attachments, MIME): Mail.ReadBasic deliberately excludes it.
+  mailContent:
+    deny: { code: ErrorAccessDenied, message: Access is denied. Check credentials and try again. }
+    read:
+      self: [Mail.Read, Mail.ReadWrite]
+      other: [Mail.Read.Shared, Mail.ReadWrite.Shared]
+      app: [Mail.Read, Mail.ReadWrite]
+    write:
+      self: [Mail.ReadWrite]
+      other: [Mail.ReadWrite.Shared]
+      app: [Mail.ReadWrite]
+  # Mail folders: the narrower MailboxFolder.* permissions (folder tree only) or any Mail.* permission.
+  mailFolders:
+    deny: { code: ErrorAccessDenied, message: Access is denied. Check credentials and try again. }
+    read:
+      self: [MailboxFolder.Read, MailboxFolder.ReadWrite, Mail.ReadBasic, Mail.Read, Mail.ReadWrite]
+      other: [Mail.ReadBasic.Shared, Mail.Read.Shared, Mail.ReadWrite.Shared]
+      app: [MailboxFolder.Read.All, MailboxFolder.ReadWrite.All, Mail.ReadBasic.All, Mail.Read, Mail.ReadWrite]
+    write:
+      self: [MailboxFolder.ReadWrite, Mail.ReadWrite]
+      other: [Mail.ReadWrite.Shared]
+      app: [MailboxFolder.ReadWrite.All, Mail.ReadWrite]
+  mailboxSettings:
+    deny: { code: ErrorAccessDenied, message: Access is denied. Check credentials and try again. }
+    read:
+      self: [MailboxSettings.Read, MailboxSettings.ReadWrite]
+      app: [MailboxSettings.Read, MailboxSettings.ReadWrite]
+    write:
+      self: [MailboxSettings.ReadWrite]
+      app: [MailboxSettings.ReadWrite]
+
+types:
+  mailFolder:
+    odataType: '#microsoft.graph.mailFolder'
+    open: true
+    properties:
+      id: string readOnly
+      displayName: { type: string, required: true }
+      wellKnownName: string readOnly
+      parentFolderId: string readOnly
+      childFolderCount: { type: integer, computed: "count(filter(query(concat('/users/', item._ownerId, '/mailFolders')), 'x.parentFolderId eq item.id'))" }
+      unreadItemCount: { type: integer, computed: "count(filter(query(concat('/users/', item._ownerId, '/messages')), 'x.parentFolderId eq item.id and x.isRead eq false'))" }
+      totalItemCount: { type: integer, computed: "count(filter(query(concat('/users/', item._ownerId, '/messages')), 'x.parentFolderId eq item.id'))" }
+      isHidden: boolean
+    defaults:
+      _ownerId: ${owner.id}
+      isHidden: false
+      parentFolderId: ${concat(owner.id, '-msgfolderroot')}
+    hooks:
+      beforeDelete:
+        # Well-known (distinguished) folders cannot be deleted.
+        - validate: "item.wellKnownName eq null"
+          status: 403
+          code: ErrorDeleteDistinguishedFolder
+          message: "Distinguished folders cannot be deleted."
+      # A deleted folder takes its messages and child folders with it (no orphans left in the mailbox).
+      afterDelete:
+        - foreach: "filter(query(concat('/users/', item._ownerId, '/messages')), 'x.parentFolderId eq item.id')"
+          as: gone
+          do: "delete(entity=gone)"
+        - foreach: "filter(query(concat('/users/', item._ownerId, '/mailFolders')), 'x.parentFolderId eq item.id')"
+          as: child
+          do: "delete(entity=child)"
+
+  message:
+    odataType: '#microsoft.graph.message'
+    idFormat: message
+    open: true
+    properties:
+      id: string readOnly
+      subject: string
+      body: object
+      bodyPreview: { type: string, computed: "preview(item.body)" }
+      importance: { type: string, enum: [low, normal, high] }
+      isRead: boolean
+      isDraft: boolean readOnly
+      isReadReceiptRequested: boolean
+      from: object
+      sender: object
+      toRecipients: array
+      ccRecipients: array
+      bccRecipients: array
+      replyTo: array
+      categories: array
+      flag: object
+      receivedDateTime: datetime readOnly
+      sentDateTime: datetime readOnly
+      createdDateTime: datetime readOnly
+      lastModifiedDateTime: datetime readOnly
+      parentFolderId: string
+      conversationId: string readOnly
+      internetMessageId: string readOnly
+      hasAttachments: { type: boolean, computed: "count(item._attachments) gt 0" }
+      webLink: string readOnly
+      inferenceClassification: { type: string, enum: [focused, other] }
+    defaults:
+      subject: ''
+      body: { contentType: text, content: '' }
+      importance: normal
+      isRead: true
+      isDraft: true
+      isReadReceiptRequested: false
+      toRecipients: []
+      ccRecipients: []
+      bccRecipients: []
+      replyTo: []
+      categories: []
+      flag: { flagStatus: notFlagged }
+      inferenceClassification: focused
+      createdDateTime: ${now()}
+      lastModifiedDateTime: ${now()}
+      receivedDateTime: ${now()}
+      conversationId: ${coalesce(input.conversationId, newid('conversation'))}
+      internetMessageId: "<${newid('guid')}@contoso.onmicrosoft.com>"
+      from: "${coalesce(input.from, object('emailAddress', object('name', owner.displayName, 'address', owner.mail)))}"
+      sender: "${coalesce(input.sender, input.from, object('emailAddress', object('name', owner.displayName, 'address', owner.mail)))}"
+    hooks:
+      beforeCreate:
+        # Messages created without a folder land in Drafts (Graph semantics for POST /me/messages).
+        - "set(parentFolderId=lookup(concat('/users/', owner.id, '/mailFolders'), 'wellKnownName', 'drafts').id, when=item.parentFolderId eq null)"
+        - "set(webLink=concat('https://outlook.office365.com/owa/?ItemID=', item.id, '&exvsurl=1&viewmodel=ReadMessageItem'))"
+        # Graph normalizes the body type to lower case (clients send Text/HTML).
+        - "set(body=merge(coalesce(item.body, object()), object('contentType', tolower(coalesce(item.body.contentType, 'text')))))"
+        # Meeting messages are the derived eventMessage types: a request, a response (accepted / tentative / declined)
+        # or a cancellation; lists of messages carry their @odata.type.
+        - "set(_odataType=iif(item.meetingMessageType eq 'meetingRequest', '#microsoft.graph.eventMessageRequest', iif(item.meetingMessageType eq 'meetingCancelled', '#microsoft.graph.eventMessage', '#microsoft.graph.eventMessageResponse')), when=item.meetingMessageType ne null and item.meetingMessageType ne 'none')"
+      afterCreate:
+        # MIME uploads (and delivered copies of MIME mail) carry their parts: materialize them as attachments.
+        - foreach: "coalesce(item._mimeAttachments, array())"
+          as: part
+          do: "create(in='/users/${owner.id}/messages/${item.id}/attachments', value=omit(part, 'id', '_path', '_key'), trusted=true)"
+        - "update(entity=item, set=object('_mimeAttachments', null), hooks=false, when=item._mimeAttachments ne null)"
+      beforeUpdate:
+        - validate: "item.isDraft eq true or (changes.subject eq null and changes.body eq null and changes.toRecipients eq null)"
+          status: 400
+          code: ErrorInvalidPropertyUpdateSentMessage
+          message: "Update operation is invalid for property of a sent message."
+        # Editing content through JSON makes the stored MIME stale; $value renders from the JSON again.
+        - "set(_mime=null, when=changes.subject ne null or changes.body ne null or changes.toRecipients ne null or changes.ccRecipients ne null or changes.bccRecipients ne null)"
+        - "set(lastModifiedDateTime=now())"
+      afterUpdate:
+        - "update(entity=item, set=object('body', merge(item.body, object('contentType', tolower(coalesce(item.body.contentType, 'text'))))), hooks=false, when=changes.body ne null)"
+
+  attachment:
+    odataType: '#microsoft.graph.fileAttachment'
+    open: true
+    annotate: true
+    properties:
+      id: string readOnly
+      name: { type: string, required: true }
+      contentType: string
+      size: integer readOnly
+      isInline: boolean
+      lastModifiedDateTime: datetime readOnly
+      contentBytes: string
+    defaults:
+      isInline: false
+      contentType: application/octet-stream
+      lastModifiedDateTime: ${now()}
+      size: ${length(coalesce(input.contentBytes, '')) mul 3 div 4}
+    hooks:
+      afterCreate:
+        - "update(entity=parent, set=object('_attachments', append(coalesce(parent._attachments, array()), item.id)), hooks=false)"
+      afterDelete: "update(entity=parent, set=object('_attachments', filter(coalesce(parent._attachments, array()), 'x ne item.id')), hooks=false)"
+
+  mailboxSettings:
+    odataType: '#microsoft.graph.mailboxSettings'
+    open: true
+    updateResponse: entity
+
+  messageRule:
+    odataType: '#microsoft.graph.messageRule'
+    open: true
+    properties:
+      id: string readOnly
+      displayName: { type: string, required: true }
+      sequence: integer
+      isEnabled: boolean
+      hasError: boolean readOnly
+      isReadOnly: boolean readOnly
+      conditions: object
+      actions: object
+      exceptions: object
+    defaults:
+      isEnabled: true
+      sequence: 1
+      hasError: false
+      isReadOnly: false
+      conditions: {}
+      actions: {}
+
+  inferenceClassification:
+    odataType: '#microsoft.graph.inferenceClassification'
+    open: true
+
+  inferenceClassificationOverride:
+    odataType: '#microsoft.graph.inferenceClassificationOverride'
+    open: true
+    properties:
+      id: string readOnly
+      classifyAs: { type: string, enum: [focused, other], required: true }
+      senderEmailAddress: { type: object, required: true }
+
+programs:
+  # Runs after directory.yaml's provisioning steps (arrays concatenate): the mailbox root folder ('Top of Information
+  # Store', parent of the top-level folders whose parentFolderId is already `{user}-msgfolderroot`) and Focused Inbox.
+  provisionUser:
+    - "create(in='/users/${u.id}/mailFolders', value=object('id', concat(u.id, '-msgfolderroot'), 'displayName', 'Top of Information Store', 'wellKnownName', 'msgfolderroot', 'parentFolderId', concat(u.id, '-root'), 'isHidden', false), trusted=true)"
+    - "create(in='/users/${u.id}/inferenceClassification', value=object('id', u.id))"
+
+  # Delivers `msg` from `sender` (a user): copy in Sent Items, then one copy per resolved recipient mailbox, where the
+  # recipient's Focused Inbox overrides and inbox rules decide classification, folder, read state and categories, and
+  # automatic replies (out of office) answer the sender. External recipients (no matching user) are dropped silently,
+  # like an outbound connector would.
+  deliverMail:
+    - "let(conversation=coalesce(msg.conversationId, newid('conversation')), sentAt=now())"
+    # Attachments travel with the message: MIME parts, inline `attachments` (sendMail JSON), or a draft's stored ones.
+    - "let(files=coalesce(msg._mimeAttachments, msg.attachments, iif(msg.id ne null and msg._path ne null, query(concat('/users/', sender.id, '/messages/', msg.id, '/attachments')), array())))"
+    - "let(envelope=merge(omit(msg, 'id', 'parentFolderId', 'webLink', 'internetMessageId', 'createdDateTime', 'lastModifiedDateTime', 'attachments', '_attachments', '_mimeAttachments', '_path', '_key'), object('isDraft', false, 'conversationId', conversation, 'sentDateTime', sentAt, 'receivedDateTime', sentAt, 'from', object('emailAddress', object('name', sender.displayName, 'address', sender.mail)), 'sender', object('emailAddress', object('name', sender.displayName, 'address', sender.mail)), '_mimeAttachments', iif(count(files) gt 0, files, null))))"
+    # MIME mail keeps its Message-ID (clients thread by it); JSON mail gets a fresh one per copy.
+    - "let(envelope=merge(envelope, object('internetMessageId', msg.internetMessageId, '_mime', msg._mime)), when=msg._mime ne null and msg.internetMessageId ne null)"
+    - "create(in='/users/${sender.id}/mailFolders/sentitems/messages', value=merge(envelope, object('isRead', true)), trusted=true, when=saveToSentItems ne false)"
+    - foreach: "distinct(select(flatten(coalesce(msg.toRecipients, array()), coalesce(msg.ccRecipients, array()), coalesce(msg.bccRecipients, array())), 'emailAddress.address'))"
+      as: address
+      do:
+        - "let(target=lookup('/users', 'mail', address))"
+        - if: "target ne null"
+          then:
+            - run: deliverToMailbox
+
+  # One delivered copy for user `target` (Focused Inbox override, inbox rules, automatic reply).
+  deliverToMailbox:
+    - "let(inbox=lookup(concat('/users/', target.id, '/mailFolders'), 'wellKnownName', 'inbox'))"
+    - "let(override=first(filter(query(concat('/users/', target.id, '/inferenceClassification/overrides')), 'tolower(x.senderEmailAddress.address) eq tolower(sender.mail)')))"
+    - "let(folderId=inbox.id, markRead=false, categories=coalesce(envelope.categories, array()), importance=coalesce(envelope.importance, 'normal'), stopped=false)"
+    # Inbox rules in sequence order; the first matching rule with stopProcessingRules ends evaluation.
+    - foreach: "sortby(filter(query(concat('/users/', target.id, '/mailFolders/', inbox.id, '/messageRules')), 'x.isEnabled ne false'), 'sequence')"
+      as: rule
+      do:
+        - "let(c=coalesce(rule.conditions, object()), subjectText=tolower(coalesce(msg.subject, '')), senderText=tolower(concat(sender.mail, ' ', sender.displayName)))"
+        - "let(matched=(c.senderContains eq null or count(filter(c.senderContains, 'contains(senderText, tolower(s))', 's')) gt 0) and (c.subjectContains eq null or count(filter(c.subjectContains, 'contains(subjectText, tolower(s))', 's')) gt 0) and (c.fromAddresses eq null or count(filter(c.fromAddresses, 'tolower(s.emailAddress.address) eq tolower(sender.mail)', 's')) gt 0) and (c.importance eq null or c.importance eq importance))"
+        - if: "stopped eq false and matched eq true"
+          then:
+            - "let(a=coalesce(rule.actions, object()))"
+            - "let(destination=iif(a.delete eq true, lookup(concat('/users/', target.id, '/mailFolders'), 'wellKnownName', 'deleteditems').id, a.moveToFolder))"
+            - "assign(folderId=destination, when=destination ne null and get(concat('/users/', target.id, '/mailFolders/', destination)) ne null)"
+            - "assign(markRead=true, when=a.markAsRead eq true)"
+            - "assign(categories=distinct(flatten(categories, coalesce(a.assignCategories, array()))), when=a.assignCategories ne null)"
+            - "assign(importance=a.markImportance, when=a.markImportance ne null)"
+            - "assign(stopped=true, when=a.stopProcessingRules eq true)"
+    - "create(in='/users/${target.id}/messages', value=merge(envelope, object('parentFolderId', folderId, 'isRead', markRead, 'categories', categories, 'importance', importance, 'inferenceClassification', coalesce(override.classifyAs, 'focused'), 'bccRecipients', array())), trusted=true, as='delivered')"
+    # Automatic replies (out of office): answer internal senders, once per message, never to another automatic reply.
+    - "let(settings=get(concat('/users/', target.id, '/mailboxSettings')))"
+    - "let(oof=settings.automaticRepliesSetting)"
+    - "let(oofActive=oof ne null and (oof.status eq 'alwaysEnabled' or (oof.status eq 'scheduled' and formatdate(now(), 'yyyy-MM-ddTHH:mm:ss') ge formatdate(oof.scheduledStartDateTime.dateTime, 'yyyy-MM-ddTHH:mm:ss') and formatdate(now(), 'yyyy-MM-ddTHH:mm:ss') lt formatdate(oof.scheduledEndDateTime.dateTime, 'yyyy-MM-ddTHH:mm:ss'))))"
+    - if: "oofActive eq true and target.id ne sender.id and startswith(coalesce(msg.subject, ''), 'Automatic reply') eq false"
+      then:
+        - "create(in='/users/${sender.id}/mailFolders/inbox/messages', value=object('subject', concat('Automatic reply: ', coalesce(msg.subject, '')), 'body', object('contentType', 'html', 'content', coalesce(oof.internalReplyMessage, '')), 'isDraft', false, 'isRead', false, 'importance', 'normal', 'conversationId', conversation, 'sentDateTime', now(), 'receivedDateTime', now(), 'from', object('emailAddress', object('name', target.displayName, 'address', target.mail)), 'sender', object('emailAddress', object('name', target.displayName, 'address', target.mail)), 'toRecipients', array(object('emailAddress', object('name', sender.displayName, 'address', sender.mail)))), trusted=true)"
+
+  # Builds a reply/forward `draft` for message `item` of user `owner`; `mode` is reply | replyAll | forward.
+  composeResponse:
+    - "let(original=item, quote=concat('<hr><b>From:</b> ', item.from.emailAddress.name, '<br><b>Subject:</b> ', item.subject, '<br><br>', coalesce(item.body.content, '')))"
+    - "let(prefix=iif(mode eq 'forward', 'FW: ', 'RE: '))"
+    - "let(recipients=iif(mode eq 'forward', coalesce(body.toRecipients, body.message.toRecipients, array()), iif(mode eq 'replyAll', filter(flatten(array(original.from), original.toRecipients), 'tolower(x.emailAddress.address) ne tolower(owner.mail)'), array(original.from))))"
+    - "let(draft=object('subject', concat(prefix, original.subject), 'body', object('contentType', 'html', 'content', concat(coalesce(body.comment, ''), quote)), 'toRecipients', recipients, 'ccRecipients', iif(mode eq 'replyAll', filter(coalesce(original.ccRecipients, array()), 'tolower(x.emailAddress.address) ne tolower(owner.mail)'), array()), 'conversationId', original.conversationId))"
+    - "let(draft=merge(draft, coalesce(body.message, object())))"
+
+  # Moves/copies message `item` of `owner` into folder `body.destinationId` (id or well-known name). Exchange gives the
+  # item in the destination a new id; attachments and the original MIME travel with it. Binds `placed`.
+  placeMessage:
+    - "let(dest=get(concat('/users/', owner.id, '/mailFolders/', coalesce(body.destinationId, body.DestinationId, ''))))"
+    - validate: "dest ne null"
+      status: 400
+      code: ErrorInvalidIdMalformed
+      message: "Id is malformed."
+    - "let(files=query(concat('/users/', owner.id, '/messages/', item.id, '/attachments')))"
+    - "create(in='/users/${owner.id}/messages', value=merge(omit(item, 'id', 'webLink'), object('parentFolderId', dest.id, '_mime', item._mime, '_eventId', item._eventId, '_mimeAttachments', iif(count(files) gt 0, files, null))), trusted=true, as='placed')"
+
+  # The response body of an action that returns a message (201 Created, like POST).
+  messageCreated:
+    - "respond(status=201, body=merge(object('@odata.context', concat(request.serviceRoot, '/$metadata#users(''', owner.id, ''')/messages/$entity'), '@odata.type', '#microsoft.graph.message'), placed))"
+
+services:
+  graph:
+    resources:
+      users:
+        children:
+          sendMail:
+            action:
+              permissions: mail
+              access: send
+              status: 202
+              steps:
+                # JSON ({ message, saveToSentItems }) or Graph's MIME form: Content-Type text/plain, base64 RFC 5322 body.
+                - "let(msg=coalesce(body.message, iif(startswith(coalesce(contentType, ''), 'text/plain'), mimeparse(rawBody), null)), sender=owner, saveToSentItems=coalesce(body.saveToSentItems, true))"
+                - validate: "msg ne null"
+                  status: 400
+                  code: ErrorInvalidRequest
+                  message: "The message parameter is required."
+                - validate: "count(flatten(coalesce(msg.toRecipients, array()), coalesce(msg.ccRecipients, array()), coalesce(msg.bccRecipients, array()))) gt 0"
+                  status: 400
+                  code: ErrorInvalidRecipients
+                  message: "At least one recipient isn't valid., A message can't be sent because it contains no recipients."
+                - run: deliverMail
+
+          # Every folder of the mailbox, including the root 'Top of Information Store' (well-known name msgfolderroot,
+          # the parent of the top-level folders). Addressable by id or well-known name (`wellKnownName` is a beta
+          # property, kept because key addressing uses it). The root itself is never reported by delta: Graph tracks
+          # the folder tree below it.
+          mailFolders:
+            permissions: mailFolders
+            view:
+              type: mailFolder
+              source: mailFolders
+              where: "item.wellKnownName ne 'msgfolderroot' or not(endswith(request.path, '/delta') or endswith(request.path, '/delta()') or endswith(request.path, '/delta%28%29'))"
+            keys: [id, wellKnownName]
+            orderBy: displayName
+            # GET /me/mailFolders lists the folders directly under the root (child folders are under childFolders).
+            listWhere: "item.parentFolderId eq concat(parent.id, '-msgfolderroot') and (item.isHidden ne true or params.includeHiddenFolders eq 'true')"
+            delta: true                       # GET /me/mailFolders/delta: every folder below the root, flattened
+            children:
+              childFolders:
+                view:
+                  type: mailFolder
+                  source: ..
+                  where: item.parentFolderId eq parent.id
+                  defaults:
+                    parentFolderId: ${parent.id}
+                listWhere: "item.isHidden ne true or params.includeHiddenFolders eq 'true'"
+              messages:
+                permissions: mail
+                view:
+                  type: message
+                  source: ../../messages
+                  where: item.parentFolderId eq parent.id
+                  defaults:
+                    parentFolderId: ${parent.id}
+                orderBy: receivedDateTime desc
+                pageSize: 10
+                delta: true                   # GET /me/mailFolders/{id}/messages/delta (moves out report @removed)
+                requestBody:
+                  text/plain: "mimeparse(rawBody)"
+              messageRules:
+                permissions: mailboxSettings
+                collection: messageRule
+                orderBy: sequence
+              move:
+                action:
+                  access: write
+                  status: 201
+                  steps:
+                    - "let(dest=get(concat('/users/', owner.id, '/mailFolders/', coalesce(body.destinationId, body.DestinationId, ''))))"
+                    - validate: "dest ne null"
+                      status: 404
+                      code: ErrorItemNotFound
+                      message: "The specified object was not found in the store."
+                    - "update(entity=item, set=object('parentFolderId', dest.id), hooks=false)"
+                    - "respond(status=201, body=merge(object('@odata.context', concat(request.serviceRoot, '/$metadata#users(''', owner.id, ''')/mailFolders/$entity')), get(concat('/users/', owner.id, '/mailFolders/', item.id))))"
+              copy:
+                action:
+                  access: write
+                  status: 201
+                  # Copies the folder itself (not its contents), like Graph's mailFolder: copy.
+                  steps:
+                    - "let(dest=get(concat('/users/', owner.id, '/mailFolders/', coalesce(body.destinationId, body.DestinationId, ''))))"
+                    - validate: "dest ne null"
+                      status: 404
+                      code: ErrorItemNotFound
+                      message: "The specified object was not found in the store."
+                    - "create(in='/users/${owner.id}/mailFolders', value=object('displayName', item.displayName, 'parentFolderId', dest.id, 'isHidden', item.isHidden), trusted=true, as='copied')"
+                    - "respond(status=201, body=merge(object('@odata.context', concat(request.serviceRoot, '/$metadata#users(''', owner.id, ''')/mailFolders/$entity')), copied))"
+
+          messages:
+            collection: message
+            permissions: mail
+            orderBy: receivedDateTime desc
+            pageSize: 10
+            # Graph MIME upload: Content-Type text/plain, body = base64 RFC 5322 message → a draft.
+            requestBody:
+              text/plain: "mimeparse(rawBody)"
+            children:
+              $value:
+                # The message as RFC 5322: the MIME it was created/sent with, else rendered from its JSON.
+                permissions: mailContent
+                media:
+                  expression: "coalesce(item._mime, mimeformat(item, query(concat('/users/', owner.id, '/messages/', item.id, '/attachments'))))"
+                  contentType: text/plain
+              attachments:
+                permissions: mailContent
+                collection: attachment
+                children:
+                  $value:
+                    # The raw file (the decoded bytes of the base64 contentBytes), with the attachment's own content type.
+                    media: { property: contentBytes, contentTypeProperty: contentType, encoding: base64 }
+              send:
+                action:
+                  access: send
+                  status: 202
+                  steps:
+                    - validate: "item.isDraft eq true"
+                      status: 400
+                      code: ErrorInvalidOperation
+                      message: "Only draft messages can be sent."
+                    - validate: "count(flatten(coalesce(item.toRecipients, array()), coalesce(item.ccRecipients, array()), coalesce(item.bccRecipients, array()))) gt 0"
+                      status: 400
+                      code: ErrorInvalidRecipients
+                      message: "At least one recipient isn't valid., A message can't be sent because it contains no recipients."
+                    - "let(msg=item, sender=owner, saveToSentItems=true) | run(deliverMail) | delete(entity=item)"
+              reply:
+                action:
+                  access: send
+                  status: 202
+                  steps: "let(mode='reply') | run(composeResponse) | let(msg=draft, sender=owner, saveToSentItems=true) | run(deliverMail)"
+              replyAll:
+                action:
+                  access: send
+                  status: 202
+                  steps: "let(mode='replyAll') | run(composeResponse) | let(msg=draft, sender=owner, saveToSentItems=true) | run(deliverMail)"
+              forward:
+                action:
+                  access: send
+                  status: 202
+                  steps:
+                    - "let(mode='forward') | run(composeResponse)"
+                    - validate: "count(draft.toRecipients) gt 0"
+                      status: 400
+                      code: ErrorInvalidRecipients
+                      message: "At least one recipient is required."
+                    - "let(msg=draft, sender=owner, saveToSentItems=true) | run(deliverMail)"
+              createReply:
+                action:
+                  access: write
+                  status: 201
+                  returns: message
+                  steps: "let(mode='reply') | run(composeResponse) | create(in='/users/${owner.id}/messages', value=draft, as='placed') | run(messageCreated)"
+              createReplyAll:
+                action:
+                  access: write
+                  status: 201
+                  returns: message
+                  steps: "let(mode='replyAll') | run(composeResponse) | create(in='/users/${owner.id}/messages', value=draft, as='placed') | run(messageCreated)"
+              createForward:
+                action:
+                  access: write
+                  status: 201
+                  returns: message
+                  steps: "let(mode='forward') | run(composeResponse) | create(in='/users/${owner.id}/messages', value=draft, as='placed') | run(messageCreated)"
+              move:
+                action:
+                  access: write
+                  status: 201
+                  returns: message
+                  steps: "run(placeMessage) | delete(entity=item) | run(messageCreated)"
+              copy:
+                action:
+                  access: write
+                  status: 201
+                  returns: message
+                  steps: "run(placeMessage) | run(messageCreated)"
+
+          mailboxSettings:
+            singleton: mailboxSettings
+            permissions: mailboxSettings
+            # GET /me/mailboxSettings/{property}: one setting (complex values as objects, primitives as { value }).
+            children:
+              automaticRepliesSetting:
+                function: { steps: "return(coalesce(item.automaticRepliesSetting, object()))" }
+              language:
+                function: { steps: "return(coalesce(item.language, object()))" }
+              workingHours:
+                function: { steps: "return(coalesce(item.workingHours, object()))" }
+              timeZone:
+                function: { steps: "return(item.timeZone)" }
+              dateFormat:
+                function: { steps: "return(item.dateFormat)" }
+              timeFormat:
+                function: { steps: "return(item.timeFormat)" }
+
+          inferenceClassification:
+            singleton: inferenceClassification
+            permissions: mail
+            children:
+              overrides:
+                collection: inferenceClassificationOverride
+                permissions: mail
+                hooks:
+                  # One override per sender: a second one for the same address is a conflict.
+                  beforeCreate:
+                    - validate: "count(filter(query(concat('/users/', owner.id, '/inferenceClassification/overrides')), 'tolower(x.senderEmailAddress.address) eq tolower(input.senderEmailAddress.address)')) eq 0"
+                      status: 409
+                      code: ErrorItemAlreadyExists
+                      message: "An override for this sender already exists."

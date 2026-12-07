@@ -1,0 +1,384 @@
+# Azure Resource Manager (management.azure.com). Every provider/resource type works generically (CRUD at any
+# scope, nested and extension resources, tags, systemData, async operations, deployments of ARM templates);
+# this catalog adds per-type defaults, DSL hooks and POST actions, plus Azure RBAC role definitions.
+services:
+  arm:
+    protocol: arm
+    hosts: [management.azure.com, management.usgovcloudapi.net, management.chinacloudapi.cn]
+    audiences: ["https://management.azure.com", "https://management.azure.com/", "https://management.core.windows.net/", "797f4846-ba00-4fd7-ba43-dac1f8f63013"]
+    # ARM's 401 for a request without a token.
+    missingToken:
+      code: AuthenticationFailed
+      message: "Authentication failed. The 'Authorization' header is missing."
+      challenge: 'Bearer authorization_uri="https://login.windows.net/", error="invalid_token", error_description="The authentication failed because of missing ''Authorization'' header."'
+
+azure:
+  enforceRbac: true
+  allowUnknownResourceTypes: true
+  locations: [westeurope, northeurope, germanywestcentral, swedencentral, uksouth, francecentral, eastus, eastus2, westus2, westus3, centralus, canadacentral, australiaeast, japaneast, southeastasia, global]
+
+  # Built-in roles (ids are the public Azure built-in role ids).
+  roleDefinitions:
+    - id: 8e3af657-a8ff-443c-a75c-2fe8c4bcb635
+      name: Owner
+      description: Grants full access to manage all resources, including the ability to assign roles in Azure RBAC.
+      actions: ["*"]
+    - id: b24988ac-6180-42a0-ab88-20f7382dd24c
+      name: Contributor
+      description: Grants full access to manage all resources, but does not allow you to assign roles in Azure RBAC.
+      actions: ["*"]
+      notActions: ["Microsoft.Authorization/*/Delete", "Microsoft.Authorization/*/Write", "Microsoft.Authorization/elevateAccess/Action", "Microsoft.Blueprint/blueprintAssignments/write", "Microsoft.Blueprint/blueprintAssignments/delete"]
+    - id: acdd72a7-3385-48ef-bd42-f606fba81ae7
+      name: Reader
+      description: View all resources, but does not allow you to make any changes.
+      actions: ["*/read"]
+    - id: 18d7d88d-d35e-4fb5-a5c3-7773c20a72d9
+      name: User Access Administrator
+      description: Lets you manage user access to Azure resources.
+      actions: ["*/read", "Microsoft.Authorization/*", "Microsoft.Support/*"]
+    - id: ba92f5b4-2d11-453d-a403-e96b0029c9fe
+      name: Storage Blob Data Contributor
+      actions: ["Microsoft.Storage/storageAccounts/blobServices/containers/*", "Microsoft.Storage/storageAccounts/blobServices/generateUserDelegationKey/action"]
+      dataActions: ["Microsoft.Storage/storageAccounts/blobServices/containers/blobs/*"]
+    - id: 2a2b9908-6ea1-4ae2-8e65-a410df84e7d1
+      name: Storage Blob Data Reader
+      actions: ["Microsoft.Storage/storageAccounts/blobServices/containers/read", "Microsoft.Storage/storageAccounts/blobServices/generateUserDelegationKey/action"]
+      dataActions: ["Microsoft.Storage/storageAccounts/blobServices/containers/blobs/read"]
+    - id: 00482a5a-887f-4fb3-b363-3b7fe8e74483
+      name: Key Vault Administrator
+      actions: ["Microsoft.Authorization/*/read", "Microsoft.Insights/alertRules/*", "Microsoft.Resources/deployments/*", "Microsoft.Resources/subscriptions/resourceGroups/read", "Microsoft.Support/*", "Microsoft.KeyVault/checkNameAvailability/read", "Microsoft.KeyVault/deletedVaults/read", "Microsoft.KeyVault/locations/*/read", "Microsoft.KeyVault/vaults/*/read", "Microsoft.KeyVault/operations/read"]
+      dataActions: ["Microsoft.KeyVault/vaults/*"]
+    - id: b86a8fe4-44ce-4948-aee5-eccb2c155cd7
+      name: Key Vault Secrets Officer
+      actions: ["Microsoft.Authorization/*/read", "Microsoft.KeyVault/vaults/*/read", "Microsoft.Resources/subscriptions/resourceGroups/read"]
+      dataActions: ["Microsoft.KeyVault/vaults/secrets/*"]
+    - id: 4633458b-17de-408a-b874-0445c86b69e6
+      name: Key Vault Secrets User
+      dataActions: ["Microsoft.KeyVault/vaults/secrets/getSecret/action", "Microsoft.KeyVault/vaults/secrets/readMetadata/action"]
+    - id: 5e0bd9bd-7b93-4f28-af87-19fc36ad61bd
+      name: Cognitive Services OpenAI User
+      actions: ["Microsoft.CognitiveServices/*/read", "Microsoft.Authorization/roleAssignments/read", "Microsoft.Authorization/roleDefinitions/read"]
+      dataActions: ["Microsoft.CognitiveServices/accounts/OpenAI/*/read", "Microsoft.CognitiveServices/accounts/OpenAI/engines/completions/action", "Microsoft.CognitiveServices/accounts/OpenAI/deployments/chat/completions/action"]
+
+  providers:
+    Microsoft.Storage:
+      resourceTypes:
+        storageAccounts:
+          async: true
+          apiVersions: [2021-09-01, 2022-09-01, 2023-01-01, 2023-05-01, 2024-01-01]
+          defaults:
+            kind: StorageV2
+            sku: { name: Standard_LRS, tier: Standard }
+            properties:
+              accessTier: Hot
+              minimumTlsVersion: TLS1_2
+              supportsHttpsTrafficOnly: true
+              allowBlobPublicAccess: false
+              primaryLocation: ${item.location}
+              statusOfPrimary: available
+              creationTime: ${now()}
+              primaryEndpoints:
+                blob: "https://${item.name}.blob.core.windows.net/"
+                queue: "https://${item.name}.queue.core.windows.net/"
+                table: "https://${item.name}.table.core.windows.net/"
+                file: "https://${item.name}.file.core.windows.net/"
+                dfs: "https://${item.name}.dfs.core.windows.net/"
+                web: "https://${item.name}.z6.web.core.windows.net/"
+          hooks:
+            beforePut:
+              - validate: "matches(item.name, '^[a-z0-9]{3,24}$')"
+                status: 400
+                code: AccountNameInvalid
+                message: "${concat(item.name, ' is not a valid storage account name. Storage account name must be between 3 and 24 characters in length and use numbers and lower-case letters only.')}"
+              - validate: "existing ne null or armresource('Microsoft.Storage/storageAccounts', item.name) eq null"
+                status: 409
+                code: StorageAccountAlreadyTaken
+                message: "${concat('The storage account named ', item.name, ' is already taken.')}"
+          actions:
+            listKeys: "return(object('keys', array(object('keyName', 'key1', 'value', base64(hash(item.id, 'key1')), 'permissions', 'FULL', 'creationTime', item.properties.creationTime), object('keyName', 'key2', 'value', base64(hash(item.id, 'key2')), 'permissions', 'FULL', 'creationTime', item.properties.creationTime))))"
+            regenerateKey: "return(object('keys', array(object('keyName', coalesce(body.keyName, 'key1'), 'value', base64(hash(item.id, newid('guid'))), 'permissions', 'FULL'))))"
+        storageAccounts/blobServices:
+          tracked: false
+          defaults: { properties: { deleteRetentionPolicy: { enabled: false } } }
+        storageAccounts/blobServices/containers:
+          tracked: false
+          defaults: { properties: { publicAccess: None, leaseState: Available, hasImmutabilityPolicy: false, hasLegalHold: false } }
+        checkNameAvailability:
+          tracked: false
+
+    Microsoft.KeyVault:
+      resourceTypes:
+        vaults:
+          apiVersions: [2021-10-01, 2022-07-01, 2023-02-01, 2023-07-01, 2024-11-01]
+          defaults:
+            properties:
+              tenantId: ${tenant.id}
+              sku: { family: A, name: standard }
+              enableRbacAuthorization: true
+              enableSoftDelete: true
+              softDeleteRetentionInDays: 90
+              vaultUri: "https://${item.name}.vault.azure.net/"
+              accessPolicies: []
+          hooks:
+            beforePut:
+              - validate: "matches(item.name, '^[a-zA-Z][a-zA-Z0-9-]{1,22}[a-zA-Z0-9]$')"
+                status: 400
+                code: VaultNameNotValid
+                message: "The vault name must be 3-24 characters, start with a letter and contain only letters, digits and dashes."
+        vaults/secrets:
+          tracked: false
+          defaults:
+            properties:
+              secretUri: "https://${last(split(parent.id, '/'))}.vault.azure.net/secrets/${item.name}"
+              attributes: { enabled: true, created: 0, updated: 0 }
+
+    Microsoft.Web:
+      resourceTypes:
+        serverfarms:
+          defaults: { kind: app, sku: { name: B1, tier: Basic, size: B1, family: B, capacity: 1 }, properties: { status: Ready, numberOfSites: 0, reserved: false } }
+        sites:
+          async: true
+          defaults:
+            kind: app
+            properties:
+              state: Running
+              enabled: true
+              defaultHostName: "${item.name}.azurewebsites.net"
+              hostNames: ["${item.name}.azurewebsites.net"]
+              httpsOnly: true
+              siteConfig: { linuxFxVersion: '', alwaysOn: false }
+          actions:
+            start: "update(entity=item, set=object('properties', object('state', 'Running')))"
+            stop: "update(entity=item, set=object('properties', object('state', 'Stopped')))"
+            restart: "log(concat('restarted ', item.name))"
+            config: "return(object('properties', item.properties.siteConfig))"
+        sites/config:
+          tracked: false
+
+    Microsoft.Compute:
+      resourceTypes:
+        virtualMachines:
+          async: true
+          defaults:
+            properties:
+              vmId: ${newid('guid')}
+              hardwareProfile: { vmSize: Standard_B2s }
+              instanceView: { statuses: [{ code: ProvisioningState/succeeded, level: Info, displayStatus: Provisioning succeeded }, { code: PowerState/running, level: Info, displayStatus: VM running }] }
+          actions:
+            start: "update(entity=item, set=object('properties', object('instanceView', object('statuses', array(object('code', 'ProvisioningState/succeeded'), object('code', 'PowerState/running', 'displayStatus', 'VM running'))))))"
+            powerOff: "update(entity=item, set=object('properties', object('instanceView', object('statuses', array(object('code', 'ProvisioningState/succeeded'), object('code', 'PowerState/stopped', 'displayStatus', 'VM stopped'))))))"
+            deallocate: "update(entity=item, set=object('properties', object('instanceView', object('statuses', array(object('code', 'ProvisioningState/succeeded'), object('code', 'PowerState/deallocated', 'displayStatus', 'VM deallocated'))))))"
+            restart: "log(concat('restarted ', item.name))"
+            instanceView: "return(item.properties.instanceView)"
+        disks:
+          defaults: { sku: { name: Premium_LRS }, properties: { diskSizeGB: 128, diskState: Unattached } }
+
+    Microsoft.Network:
+      resourceTypes:
+        virtualNetworks:
+          defaults: { properties: { addressSpace: { addressPrefixes: [10.0.0.0/16] }, subnets: [] } }
+        virtualNetworks/subnets:
+          tracked: false
+          defaults: { properties: { addressPrefix: 10.0.0.0/24 } }
+        networkSecurityGroups:
+          defaults: { properties: { securityRules: [] } }
+        publicIPAddresses:
+          defaults: { sku: { name: Standard }, properties: { publicIPAllocationMethod: Static, ipAddress: "20.${length(item.name) add 40}.1.10" } }
+        networkInterfaces:
+          defaults: { properties: { ipConfigurations: [] } }
+        privateEndpoints: {}
+        privateDnsZones:
+          tracked: false
+        dnsZones: {}
+
+    Microsoft.Sql:
+      resourceTypes:
+        servers:
+          defaults: { properties: { version: '12.0', state: Ready, fullyQualifiedDomainName: "${item.name}.database.windows.net", publicNetworkAccess: Enabled } }
+        servers/databases:
+          defaults: { sku: { name: GP_S_Gen5_1, tier: GeneralPurpose }, properties: { status: Online, collation: SQL_Latin1_General_CP1_CI_AS, maxSizeBytes: 34359738368 } }
+
+    Microsoft.DocumentDB:
+      resourceTypes:
+        databaseAccounts:
+          async: true
+          defaults: { kind: GlobalDocumentDB, properties: { databaseAccountOfferType: Standard, documentEndpoint: "https://${item.name}.documents.azure.com:443/", consistencyPolicy: { defaultConsistencyLevel: Session } } }
+          actions:
+            listKeys: "return(object('primaryMasterKey', base64(hash(item.id, 'p')), 'secondaryMasterKey', base64(hash(item.id, 's')), 'primaryReadonlyMasterKey', base64(hash(item.id, 'pr')), 'secondaryReadonlyMasterKey', base64(hash(item.id, 'sr'))))"
+            listConnectionStrings: "return(object('connectionStrings', array(object('connectionString', concat('AccountEndpoint=https://', item.name, '.documents.azure.com:443/;AccountKey=', base64(hash(item.id, 'p')), ';'), 'description', 'Primary SQL Connection String'))))"
+
+    Microsoft.CognitiveServices:
+      resourceTypes:
+        accounts:
+          defaults: { kind: OpenAI, sku: { name: S0 }, properties: { endpoint: "https://${item.name}.openai.azure.com/", customSubDomainName: "${item.name}", publicNetworkAccess: Enabled } }
+          actions:
+            listKeys: "return(object('key1', hash(item.id, 'k1'), 'key2', hash(item.id, 'k2')))"
+        accounts/deployments:
+          tracked: false
+          defaults: { sku: { name: Standard, capacity: 10 }, properties: { model: { format: OpenAI, name: gpt-4o-mini, version: '2024-07-18' }, versionUpgradeOption: OnceNewDefaultVersionAvailable } }
+
+    Microsoft.ContainerService:
+      resourceTypes:
+        managedClusters:
+          async: true
+          defaults: { properties: { kubernetesVersion: '1.30', dnsPrefix: "${item.name}-dns", fqdn: "${item.name}-dns.hcp.${item.location}.azmk8s.io", powerState: { code: Running }, agentPoolProfiles: [{ name: nodepool1, count: 3, vmSize: Standard_DS2_v2, mode: System }] } }
+
+    # Power Platform billing policies are backed by a Microsoft.PowerPlatform/accounts resource. It lives in a Power
+    # Platform geography, not an Azure region (resource provider metadata: 18 locations, API 2020-10-30-preview).
+    Microsoft.PowerPlatform:
+      resourceTypes:
+        accounts:
+          apiVersions: [2020-10-30-preview]
+          locations: [asia, australia, brazil, canada, europe, france, germany, india, italy, japan, korea, norway, poland, singapore, southafrica, sweden, switzerland, unitedstates]
+
+    Microsoft.App:
+      resourceTypes:
+        managedEnvironments:
+          defaults: { properties: { defaultDomain: "${hash(item.name)}.${item.location}.azurecontainerapps.io" } }
+        containerApps:
+          defaults: { properties: { runningStatus: Running, latestRevisionFqdn: "${item.name}.azurecontainerapps.io", configuration: { ingress: { external: true, targetPort: 80 } } } }
+
+    Microsoft.ContainerRegistry:
+      resourceTypes:
+        registries:
+          defaults: { sku: { name: Basic }, properties: { loginServer: "${item.name}.azurecr.io", adminUserEnabled: false } }
+
+    Microsoft.ManagedIdentity:
+      resourceTypes:
+        userAssignedIdentities:
+          # A user-assigned identity is a service principal in Entra ID: create it in the directory too.
+          defaults: { properties: { tenantId: "${tenant.id}", principalId: "${newid('guid')}", clientId: "${newid('guid')}" } }
+          hooks:
+            afterPut: "create(in='/servicePrincipals', value=object('id', item.properties.principalId, 'appId', item.properties.clientId, 'displayName', item.name, 'servicePrincipalType', 'ManagedIdentity', 'alternativeNames', array(concat('isExplicit=True'), item.id)), when=existing eq null)"
+            afterDelete: "delete(at=concat('/servicePrincipals/', item.properties.principalId))"
+
+    Microsoft.Insights:
+      resourceTypes:
+        components:
+          defaults: { kind: web, properties: { Application_Type: web, InstrumentationKey: "${newid('guid')}", ConnectionString: "InstrumentationKey=${newid('guid')};IngestionEndpoint=https://${item.location}.in.applicationinsights.azure.com/" } }
+        diagnosticSettings:
+          tracked: false
+
+    Microsoft.OperationalInsights:
+      resourceTypes:
+        workspaces:
+          defaults: { properties: { customerId: "${newid('guid')}", sku: { name: PerGB2018 }, retentionInDays: 30 } }
+
+    Microsoft.ServiceBus:
+      resourceTypes:
+        namespaces:
+          defaults: { sku: { name: Standard, tier: Standard }, properties: { serviceBusEndpoint: "https://${item.name}.servicebus.windows.net:443/", status: Active } }
+        namespaces/queues:
+          tracked: false
+          defaults: { properties: { maxSizeInMegabytes: 1024, status: Active, messageCount: 0 } }
+        namespaces/topics:
+          tracked: false
+          defaults: { properties: { maxSizeInMegabytes: 1024, status: Active } }
+
+    Microsoft.EventHub:
+      resourceTypes:
+        namespaces:
+          defaults: { sku: { name: Standard, tier: Standard, capacity: 1 }, properties: { serviceBusEndpoint: "https://${item.name}.servicebus.windows.net:443/", status: Active } }
+        namespaces/eventhubs:
+          tracked: false
+          defaults: { properties: { partitionCount: 2, messageRetentionInDays: 1, status: Active } }
+
+    Microsoft.Cache:
+      resourceTypes:
+        redis:
+          async: true
+          defaults: { properties: { sku: { name: Basic, family: C, capacity: 0 }, hostName: "${item.name}.redis.cache.windows.net", port: 6379, sslPort: 6380, redisVersion: '6.0' } }
+
+    Microsoft.Search:
+      resourceTypes:
+        searchServices:
+          defaults: { sku: { name: basic }, properties: { replicaCount: 1, partitionCount: 1, status: running, endpoint: "https://${item.name}.search.windows.net" } }
+
+    Microsoft.MachineLearningServices:
+      resourceTypes:
+        workspaces:
+          defaults: { properties: { discoveryUrl: "https://${item.location}.api.azureml.ms/discovery", workspaceId: "${newid('guid')}" } }
+
+    Microsoft.Logic:
+      resourceTypes:
+        workflows:
+          defaults: { properties: { state: Enabled, definition: {} } }
+
+    Microsoft.Resources:
+      resourceTypes:
+        deployments:
+          tracked: false
+          hooks:
+            # Deployment operations (GET .../deployments/{name}/operations): one Create operation per deployed resource,
+            # stored as child resources through the ARM pipeline itself (same caller, same RBAC).
+            afterPut:
+              - foreach: "coalesce(item.properties.outputResources, array())"
+                as: r
+                do:
+                  - "let(target=split(last(split(r.id, '/providers/')), '/'))"
+                  - "request(method='PUT', url=concat('https://management.azure.com', item.id, '/operations/', toupper(substring(hash(item.id, r.id), 0, 20)), '?api-version=2021-04-01'), body=object('operationId', toupper(substring(hash(item.id, r.id), 0, 20)), 'properties', object('provisioningOperation', 'Create', 'provisioningState', 'Succeeded', 'timestamp', item.properties.timestamp, 'duration', 'PT1S', 'trackingId', guid(item.id, r.id, 'tracking'), 'serviceRequestId', guid(item.id, r.id, 'request'), 'statusCode', 'Created', 'targetResource', object('id', r.id, 'resourceType', concat(at(target, 0), '/', at(target, 1)), 'resourceName', at(target, 2)))))"
+        deployments/operations:
+          tracked: false
+          provisioningState: false
+        tags:
+          tracked: false
+
+    Microsoft.Authorization:
+      resourceTypes:
+        roleAssignments:
+          tracked: false
+          hooks:
+            beforePut:
+              # The principal must exist in Entra ID, unless principalType is given (the documented replication-delay escape).
+              - validate: "item.properties.principalType ne null or get(concat('/users/', item.properties.principalId)) ne null or get(concat('/servicePrincipals/', item.properties.principalId)) ne null or get(concat('/groups/', item.properties.principalId)) ne null"
+                status: 400
+                code: PrincipalNotFound
+                message: "${concat('Principal ', replace(item.properties.principalId, '-', ''), ' does not exist in the directory ', tenant.id, '. Check that you have the correct principal ID. If you are creating this principal and then immediately assigning a role, this error might be related to a replication delay. In this case, set the role assignment principalType property to a value, such as ServicePrincipal, User, or Group.  See https://aka.ms/docs-principaltype')}"
+              # One assignment per (principal, role, scope).
+              - validate: "count(filter(armresources('Microsoft.Authorization/roleAssignments'), 'tolower(x.name) ne tolower(item.name) and tolower(x.properties.principalId) eq tolower(item.properties.principalId) and tolower(last(split(x.properties.roleDefinitionId, ''/''))) eq tolower(last(split(item.properties.roleDefinitionId, ''/''))) and tolower(x.properties.scope) eq tolower(item.properties.scope)')) eq 0"
+                status: 409
+                code: RoleAssignmentExists
+                message: "The role assignment already exists."
+        policyAssignments:
+          tracked: false
+        locks:
+          tracked: false
+
+  subscriptions:
+    - subscriptionId: 9f1c2d3e-4b5a-6789-0abc-def123456789
+      displayName: Contoso Production
+    - subscriptionId: 1a2b3c4d-5e6f-7a8b-9c0d-e1f2a3b4c5d6
+      displayName: Contoso Dev/Test
+
+  # Seed resources (id + body); ids may use ${...} templates. Applied after the Graph seed.
+  seed:
+    - id: /subscriptions/9f1c2d3e-4b5a-6789-0abc-def123456789/resourceGroups/rg-contoso-prod
+      body: { location: westeurope, tags: { env: prod, owner: megan } }
+    - id: /subscriptions/1a2b3c4d-5e6f-7a8b-9c0d-e1f2a3b4c5d6/resourceGroups/rg-contoso-dev
+      body: { location: westeurope, tags: { env: dev } }
+    - id: /subscriptions/9f1c2d3e-4b5a-6789-0abc-def123456789/resourceGroups/rg-contoso-prod/providers/Microsoft.Storage/storageAccounts/stcontosoprod
+      body: { location: westeurope, tags: { env: prod } }
+    - id: /subscriptions/9f1c2d3e-4b5a-6789-0abc-def123456789/resourceGroups/rg-contoso-prod/providers/Microsoft.KeyVault/vaults/kv-contoso-prod
+      body: { location: westeurope, properties: { enableRbacAuthorization: true } }
+    - id: /subscriptions/9f1c2d3e-4b5a-6789-0abc-def123456789/resourceGroups/rg-contoso-prod/providers/Microsoft.CognitiveServices/accounts/oai-contoso
+      body: { location: swedencentral, kind: OpenAI, sku: { name: S0 } }
+    - id: /subscriptions/9f1c2d3e-4b5a-6789-0abc-def123456789/resourceGroups/rg-contoso-prod/providers/Microsoft.CognitiveServices/accounts/oai-contoso/deployments/gpt-4o-mini
+      body: { properties: { model: { format: OpenAI, name: gpt-4o-mini, version: '2024-07-18' } } }
+    # Megan: Owner on the production subscription; Adele: Reader on rg-contoso-prod;
+    # Megan: Key Vault Secrets Officer on the vault (data plane); Alex: nothing (→ 403 AuthorizationFailed).
+    - id: /subscriptions/9f1c2d3e-4b5a-6789-0abc-def123456789/providers/Microsoft.Authorization/roleAssignments/0b7c1d0e-0000-4000-8000-000000000001
+      body: { properties: { roleDefinitionId: /subscriptions/9f1c2d3e-4b5a-6789-0abc-def123456789/providers/Microsoft.Authorization/roleDefinitions/8e3af657-a8ff-443c-a75c-2fe8c4bcb635, principalId: 6e7b768e-07e2-4810-8459-485f84f8f204, principalType: User } }
+    - id: /subscriptions/1a2b3c4d-5e6f-7a8b-9c0d-e1f2a3b4c5d6/providers/Microsoft.Authorization/roleAssignments/0b7c1d0e-0000-4000-8000-000000000002
+      body: { properties: { roleDefinitionId: /subscriptions/1a2b3c4d-5e6f-7a8b-9c0d-e1f2a3b4c5d6/providers/Microsoft.Authorization/roleDefinitions/b24988ac-6180-42a0-ab88-20f7382dd24c, principalId: 6e7b768e-07e2-4810-8459-485f84f8f204, principalType: User } }
+    - id: /subscriptions/9f1c2d3e-4b5a-6789-0abc-def123456789/resourceGroups/rg-contoso-prod/providers/Microsoft.Authorization/roleAssignments/0b7c1d0e-0000-4000-8000-000000000003
+      body: { properties: { roleDefinitionId: /subscriptions/9f1c2d3e-4b5a-6789-0abc-def123456789/providers/Microsoft.Authorization/roleDefinitions/acdd72a7-3385-48ef-bd42-f606fba81ae7, principalId: 87d349ed-44d7-43e1-9a83-5f2406dee5bd, principalType: User } }
+    - id: /subscriptions/9f1c2d3e-4b5a-6789-0abc-def123456789/resourceGroups/rg-contoso-prod/providers/Microsoft.KeyVault/vaults/kv-contoso-prod/providers/Microsoft.Authorization/roleAssignments/0b7c1d0e-0000-4000-8000-000000000004
+      body: { properties: { roleDefinitionId: /subscriptions/9f1c2d3e-4b5a-6789-0abc-def123456789/providers/Microsoft.Authorization/roleDefinitions/b86a8fe4-44ce-4948-aee5-eccb2c155cd7, principalId: 6e7b768e-07e2-4810-8459-485f84f8f204, principalType: User } }
+    # The sample agent app (client credentials) may read secrets.
+    - id: /subscriptions/9f1c2d3e-4b5a-6789-0abc-def123456789/resourceGroups/rg-contoso-prod/providers/Microsoft.KeyVault/vaults/kv-contoso-prod/providers/Microsoft.Authorization/roleAssignments/0b7c1d0e-0000-4000-8000-000000000005
+      body: { properties: { roleDefinitionId: /subscriptions/9f1c2d3e-4b5a-6789-0abc-def123456789/providers/Microsoft.Authorization/roleDefinitions/4633458b-17de-408a-b874-0445c86b69e6, principalId: c0ffee00-0000-4000-8000-00000000a9e1, principalType: ServicePrincipal } }
+    # Lee Gu (IT admin, Power Platform Administrator in Entra): Contributor on the production subscription, enough to
+    # create the Microsoft.PowerPlatform/accounts resource of a pay-as-you-go billing policy and register resource
+    # providers (Power Platform docs: Owner or Contributor on the subscription/resource group), but not to assign roles.
+    - id: /subscriptions/9f1c2d3e-4b5a-6789-0abc-def123456789/providers/Microsoft.Authorization/roleAssignments/0b7c1d0e-0000-4000-8000-000000000006
+      body: { properties: { roleDefinitionId: /subscriptions/9f1c2d3e-4b5a-6789-0abc-def123456789/providers/Microsoft.Authorization/roleDefinitions/b24988ac-6180-42a0-ab88-20f7382dd24c, principalId: c3b8a9d2-1e4f-4a6b-9c7d-2e5f8a1b3c4d, principalType: User } }

@@ -1,0 +1,29 @@
+# Build and test output
+bin/
+obj/
+TestResults/
+*.binlog
+
+# Python
+__pycache__/
+*.pyc
+.tools/bdd-venv/
+
+# Downloads the tools fetch again on demand (Dev Proxy, Thunderbird)
+.sandbox/
+.tools/devproxy-v4.1.0-beta.2/
+.tools/dev-proxy-linux-x64-*.zip
+
+# Node
+node_modules/
+
+# Editors
+.vs/
+.idea/
+*.swp
+
+# Run output belongs outside the tree (--work, --out); never commit one by accident
+work/
+reports/
+trace.jsonl
+devproxy.log

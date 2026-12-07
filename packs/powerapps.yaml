@@ -1,0 +1,582 @@
+# Power Apps resource provider (https://api.powerapps.com/providers/Microsoft.PowerApps, api-version 2016-11-01,
+# token audience https://service.powerapps.com/): environments, connectors (apis) and connections, and the connector
+# runtime (https://{geo}-002.azure-apim.net/apim/{api}/{connection}/..., token audience https://apihub.azure.com) that
+# calls a custom connector's backend with the secrets stored in the connection.
+# - Custom connectors are registered here by Dataverse ImportSolution (packs/dataverse.yaml) with a per-environment
+#   name shared_{name}-5f{hash}; properties.primaryRuntimeUrl is the runtime address of the api.
+# - PUT …/apis/{api}/connections/{name} creates a connection. Secure parameters (securestring, e.g. api_key) are kept
+#   hidden (`_secrets`) and never returned; listing and reading a connection shows only non-secret parameters.
+# - POST {primaryRuntimeUrl}/{connection}/mcp forwards to {scheme}://{host}{basePath}/mcp of the connector's OpenAPI
+#   definition with the stored apiKey header (securityDefinitions), through the outbound `http` step: reachability
+#   is decided by settings.outbound (allowedHosts / tunnels). The backend's status and body are passed through;
+#   no answer (unreachable, refused, not allowed, timed out) is 502 NoResponse.
+
+settings:
+  outbound:
+    # Test tunnel for the e2e suite (tests/e2e/features/powerplatform.py serves a stand-in MCP bridge on this port).
+    # `.test` is a reserved TLD, so no real host is affected.
+    tunnels:
+      bridge.e2e.test: http://127.0.0.1:47811
+
+types:
+  paEnvironment:
+    open: true
+    key: name
+
+  paApi:
+    open: true
+    key: name
+
+  paConnection:
+    open: true
+    key: name
+
+  rtApi:
+    open: true
+    key: name
+
+  rtConnection:
+    open: true
+    key: name
+
+programs:
+  paCaller:
+    - if: "header('Authorization') eq null and caller.isSystem eq true and caller.name eq null and caller.upn eq null"
+      then:
+        - respond:
+            status: 401
+            headers:
+              WWW-Authenticate: "Bearer authorization_uri=\"https://login.microsoftonline.com/common/oauth2/authorize\""
+            body:
+              error: { code: AuthenticationFailed, message: "Authentication failed. The 'Authorization' header is missing." }
+    - run: ppAdmin
+    - validate: "prop(params, 'api-version') ne null"
+      status: 400
+      code: MissingApiVersionParameter
+      message: "The api-version query parameter (?api-version=) is required for all requests."
+    # $filter is a server-side named filter here (environment eq '…', connectorName eq '…', apiId eq '…'), not an OData
+    # filter over the returned properties: the lists apply it in listWhere.
+    - "ignoreQuery(filter)"
+    # `$filter=environment eq '{id}'` scopes apis and connections to an environment (default: the default environment).
+    - "let(envFilter=iif(contains(coalesce(params.filter, ''), 'environment eq'), at(split(params.filter, ''''), 1), null))"
+    - "let(defaultEnv=first(filter(query('powerapps:/providers/Microsoft.PowerApps/environments'), 'x.properties.isDefault eq true')))"
+    - "let(scopeEnvName=coalesce(envFilter, defaultEnv.name))"
+
+  # The caller may use environment `envName` (admins: all; everyone: the default one; the creator: their own).
+  paEnvironmentAccess:
+    - "let(bapEnv=get(concat('bap:/providers/Microsoft.BusinessAppPlatform/scopes/admin/environments/', envName)))"
+    - validate: "bapEnv ne null"
+      status: 404
+      code: EnvironmentNotFound
+      message: "${concat('The environment ''', coalesce(envName, ''), ''' could not be found.')}"
+    - validate: "isAdmin or bapEnv.properties.isDefault eq true or bapEnv._ownerId eq caller.oid"
+      status: 403
+      code: Forbidden
+      message: "${concat('The user ''', coalesce(caller.upn, caller.oid), ''' does not have permission to access environment ''', envName, '''.')}"
+
+  # A custom api exists only in its environment; shared (first-party) apis everywhere.
+  paApiVisible:
+    - validate: "api eq null or api._env eq null or api._env eq scopeEnvName"
+      status: 404
+      code: ApiNotFound
+      message: "${concat('The API ''', api.name, ''' could not be found in environment ''', coalesce(scopeEnvName, ''), '''.')}"
+
+  # Splits `requested` connection parameters into the visible ones and the secure ones (securestring/secureobject
+  # per the api's connectionParameters); checks required parameters. Sets visibleParams, secretParams.
+  paConnectionParameters:
+    - "let(declared=coalesce(api.properties.connectionParameters, object()), requested=coalesce(requested, object()))"
+    - "let(visibleParams=object(), secretParams=object())"
+    - foreach: "keys(declared)"
+      as: pname
+      do:
+        - "let(pdef=prop(declared, pname))"
+        - validate: "pdef.type eq 'oauthSetting' or prop(requested, pname) ne null or tostring(pdef.uiDefinition.constraints.required) ne 'true'"
+          status: 400
+          code: InvalidConnectionParameters
+          message: "${concat('The connection parameter ''', pname, ''' is required.')}"
+    - foreach: "keys(requested)"
+      as: pname
+      do:
+        - "let(pdef=prop(declared, pname))"
+        - validate: "pdef ne null"
+          status: 400
+          code: InvalidConnectionParameters
+          message: "${concat('The connection parameter ''', pname, ''' is not defined by the API ''', api.name, '''.')}"
+        - if: "pdef.type eq 'securestring' or pdef.type eq 'secureobject'"
+          then: "assign(secretParams=merge(secretParams, object(pname, prop(requested, pname))))"
+          else: "assign(visibleParams=merge(visibleParams, object(pname, prop(requested, pname))))"
+
+  rtCaller:
+    - if: "header('Authorization') eq null and caller.isSystem eq true and caller.name eq null and caller.upn eq null"
+      then:
+        - respond:
+            status: 401
+            body:
+              error: { code: Unauthorized, message: "Authentication failed. The 'Authorization' header is missing." }
+
+  # Consent pages live on the consent host only (global.consent.azure-apim.net, {geo}.consent.azure-apim.net); the
+  # runtime hosts ({geo}-002.azure-apim.net) do not serve them.
+  rtConsentHost:
+    - "let(consentHost=tolower(first(split(replace(request.url, 'https://', ''), '/'))))"
+    - if: "not(endswith(consentHost, '.consent.azure-apim.net'))"
+      then:
+        - respond:
+            status: 404
+            body: { statusCode: 404, message: Resource not found }
+
+  # Resolves the consent state (`data`/`state`, the one-time nonce getConsentLink stored with the connection) into
+  # `consent`, the connection (`conn`) and its api (`api`); 400 when no pending consent has that nonce.
+  rtConsentState:
+    # coalesce() maps '' to null too: stateKey is null when the parameter is absent or empty.
+    - "let(stateKey=coalesce(stateParam, null))"
+    - "let(conn=first(filter(query('powerapps:/providers/Microsoft.PowerApps/connections'), 'stateKey ne null and x._consent ne null and x._consent.nonce eq stateKey')))"
+    - "let(consent=conn._consent)"
+    - "let(api=get(concat('powerapps:/providers/Microsoft.PowerApps/apis/', coalesce(conn._api, '-'))))"
+    - if: "conn eq null or api eq null"
+      then:
+        - respond:
+            status: 400
+            body:
+              error: { code: InvalidConsentState, message: "The consent request is invalid or has expired. Start the sign-in for the connection again." }
+    - "let(oauthParam=first(filter(keys(coalesce(api.properties.connectionParameters, object())), 'prop(api.properties.connectionParameters, x).type eq ''oauthSetting''')))"
+    - "let(oauth=prop(api.properties.connectionParameters, oauthParam).oAuthSettings)"
+
+  # Marks connection `conn` signed in (statuses: Connected).
+  rtConsentDone:
+    - "update(at=concat('powerapps:/providers/Microsoft.PowerApps/connections/', conn.name), set=object('properties', merge(conn.properties, object('statuses', array(object('status', 'Connected')), 'lastModifiedTime', now('ms'))), '_consentedBy', consent.objectId, '_consent', null), merge=false)"
+
+  # ---- First-party connector operations, for cloud flows and agent tools (packs/copilotstudio.yaml) ----------------
+  # In: action { operationId, apiId, parameters, authentication { value } }. Out: actionResult { statusCode, headers,
+  # body }; nothing for an operation the simulator does not have (the caller then reports NotImplemented).
+  # authentication.value is the connection key the caller holds ($ConnectionKey of X-MS-APIM-Tokens): "Key " + base64
+  # of the connection name here. Every operation acts as the user who owns that connection.
+  rtConnectorOperation:
+    - "let(opApi=last(split(coalesce(action.apiId, ''), '/')), op=action.operationId, p=coalesce(action.parameters, object()))"
+    - "let(opKey=coalesce(action.authentication.value, ''))"
+    - "let(opConnName=iif(startswith(opKey, 'Key '), base64decode(replace(opKey, 'Key ', '')), null))"
+    - "let(opConn=get(concat('powerapps:/providers/Microsoft.PowerApps/connections/', coalesce(opConnName, '-'))))"
+    - if: "opConn eq null or opConn._api ne opApi or first(opConn.properties.statuses).status ne 'Connected'"
+      then: "let(actionResult=object('statusCode', 401, 'body', object('error', object('code', 401, 'source', 'unitedstates-002.azure-apim.net', 'message', 'Error from token exchange: the connection is not valid or not signed in.'))))"
+      else:
+        - if: "opApi eq 'shared_onedriveforbusiness'"
+          then:
+            - run: rtOneDrive
+
+  # OneDrive for Business connector (learn.microsoft.com/connectors/onedriveforbusiness): the operations work on the
+  # connection owner's OneDrive through Microsoft Graph. File metadata has the connector's BlobMetadata shape.
+  rtOneDrive:
+    - "let(odOwner=opConn._owner, odDrive=concat('https://graph.microsoft.com/v1.0/users/', opConn._owner, '/drive'), odAnswer=null, odItem=null)"
+    - if: "op eq 'CreateFile'"
+      then:
+        - "let(odFolder=iif(startswith(coalesce(p.folderPath, '/'), '/'), coalesce(p.folderPath, '/'), concat('/', p.folderPath)))"
+        - request:
+            method: PUT
+            url: "${concat(odDrive, '/root:', iif(odFolder eq '/', '', odFolder), '/', p.name, ':/content')}"
+            rawBody: "${coalesce(p.body, '')}"
+            headers: { Content-Type: "${iif(endswith(tolower(coalesce(p.name, '')), '.json'), 'application/json', 'application/octet-stream')}" }
+            caller: "${odOwner}"
+            failOnError: false
+          as: odAnswer
+        - "let(odItem=iif(odAnswer.status lt 300, odAnswer.body, null))"
+    - if: "op eq 'GetFileContentByPath' or op eq 'GetFileMetadataByPath'"
+      then:
+        - request: { method: GET, url: "${concat(odDrive, '/root:', iif(startswith(coalesce(p.path, ''), '/'), p.path, concat('/', coalesce(p.path, ''))))}", caller: "${odOwner}", failOnError: false }
+          as: odAnswer
+        - "let(odItem=iif(odAnswer.status eq 200, odAnswer.body, null))"
+    - if: "op eq 'GetFileContent' or op eq 'GetFileMetadata'"
+      then:
+        - request: { method: GET, url: "${concat(odDrive, '/items/', coalesce(p.id, '-'))}", caller: "${odOwner}", failOnError: false }
+          as: odAnswer
+        - "let(odItem=iif(odAnswer.status eq 200, odAnswer.body, null))"
+    - if: "op eq 'DeleteFile'"
+      then:
+        - request: { method: DELETE, url: "${concat(odDrive, '/items/', coalesce(p.id, '-'))}", caller: "${odOwner}", failOnError: false }
+          as: odAnswer
+        - if: "odAnswer.status lt 300"
+          then: "let(actionResult=object('statusCode', 200, 'headers', object(), 'body', null))"
+    - if: "odAnswer ne null and odAnswer.status ge 300"
+      then: "let(actionResult=object('statusCode', odAnswer.status, 'headers', object(), 'body', object('status', odAnswer.status, 'message', coalesce(odAnswer.body.error.message, 'The request failed.'), 'source', 'api.connectorp.svc.ms')))"
+    - if: "odItem ne null"
+      then:
+        - "let(odParent=coalesce(last(split(coalesce(odItem.parentReference.path, ''), 'root:')), ''))"
+        - "let(odBlob=object('Id', odItem.id, 'Name', odItem.name, 'NameNoExt', first(split(odItem.name, '.')), 'DisplayName', odItem.name, 'Path', concat(odParent, '/', odItem.name), 'LastModified', odItem.lastModifiedDateTime, 'Size', odItem.size, 'MediaType', coalesce(odItem.file.mimeType, 'application/octet-stream'), 'IsFolder', odItem.folder ne null, 'ETag', odItem.eTag, 'FileLocator', odItem.id))"
+        - if: "op eq 'GetFileContentByPath' or op eq 'GetFileContent'"
+          then:
+            # The content as the connector hands it on: JSON files as JSON (inferContentType), other text as text.
+            - "let(odText=coalesce(get(concat('/users/', odOwner, '/drive/items/', odItem.id))._content, ''))"
+            - "let(odJson=iif(endswith(tolower(odItem.name), '.json'), parsejson(odText), null))"
+            - "let(actionResult=object('statusCode', 200, 'headers', object('Content-Type', coalesce(odItem.file.mimeType, 'application/octet-stream')), 'body', coalesce(odJson, odText)))"
+          else: "let(actionResult=object('statusCode', 200, 'headers', object(), 'body', odBlob))"
+
+services:
+  powerapps:
+    hosts: [api.powerapps.com]
+    audiences: ['https://service.powerapps.com/', '475226c6-020e-4fb2-8a90-7a972cbfc1d4']
+    # No token: the pack answers itself, with the challenge of the real service (see paCaller).
+    requireToken: false
+    annotations: false
+    resources:
+      providers:
+        children:
+          Microsoft.PowerApps:
+            guard: "run(paCaller)"
+            children:
+              environments:
+                collection: paEnvironment
+                keys: [name]
+                deny: [POST, PATCH, PUT, DELETE]
+                # Administrators (the expression form of program ppAdmin, packs/powerplatform.yaml), the default environment,
+                # environments the caller created.
+                listWhere: >-
+                  caller.isSystem eq true
+                  or count(filter(coalesce(caller.wids, array()), 'contains(coalesce(settings.powerplatform.adminRoleTemplateIds, array()), tolower(tostring(x)))')) gt 0
+                  or contains(coalesce(settings.powerplatform.admins, array()), caller.oid)
+                  or item.properties.isDefault eq true or get(concat('bap:/providers/Microsoft.BusinessAppPlatform/scopes/admin/environments/', item.name))._ownerId eq caller.oid
+                notFound: { code: EnvironmentNotFound, message: "The environment '{key}' could not be found." }
+                # In a guard the addressed entity is route.<resource> (`item` is only bound in hooks and actions).
+                guard:
+                  - run: paCaller
+                  - if: "route.environments ne null"
+                    then: "let(envName=route.environments.name) | run(paEnvironmentAccess)"
+                children:
+                  # Connections in an environment that the caller owns ($filter=apiId eq '/providers/Microsoft.PowerApps/apis/{api}').
+                  connections:
+                    view:
+                      type: paConnection
+                      source: ../../connections
+                      where: "item._env eq parent.name"
+                    keys: [name]
+                    listWhere: "item._owner eq caller.oid and (not(contains(coalesce(params.filter, ''), 'apiId eq')) or item._api eq last(split(at(split(params.filter, ''''), 1), '/')))"
+                    deny: [POST, PATCH, PUT, DELETE]
+              scopes:
+                children:
+                  admin:
+                    guard:
+                      - run: paCaller
+                      - validate: "isAdmin"
+                        status: 403
+                        code: Forbidden
+                        message: "The caller does not have permission to perform the operation in the admin scope."
+                    children:
+                      environments:
+                        view:
+                          type: paEnvironment
+                          source: ../../environments
+                        keys: [name]
+                        deny: [POST, PATCH, PUT, DELETE]
+                        notFound: { code: EnvironmentNotFound, message: "The environment '{key}' could not be found." }
+                        children:
+                          # Every connection in the environment ($filter=connectorName eq '{api}').
+                          connections:
+                            view:
+                              type: paConnection
+                              source: ../../connections
+                              where: "item._env eq parent.name"
+                            keys: [name]
+                            listWhere: "not(contains(coalesce(params.filter, ''), 'connectorName eq')) or item._api eq at(split(params.filter, ''''), 1)"
+                            deny: [POST, PATCH, PUT, DELETE]
+              # Connectors. GET …/apis/{api}?$filter=environment eq '{env}' → properties.primaryRuntimeUrl etc.
+              apis:
+                collection: paApi
+                keys: [name]
+                deny: [POST, PATCH, PUT, DELETE]
+                listWhere: "item._env eq null or item._env eq coalesce(iif(contains(coalesce(params.filter, ''), 'environment eq'), at(split(params.filter, ''''), 1), null), concat('Default-', tenant.id))"
+                notFound: { code: ApiNotFound, message: "The API '{key}' could not be found." }
+                guard:
+                  - run: paCaller
+                  - "let(envName=scopeEnvName) | run(paEnvironmentAccess)"
+                  - "let(api=route.apis) | run(paApiVisible)"
+                children:
+                  connections:
+                    view:
+                      type: paConnection
+                      source: ../../connections
+                      where: "item._api eq parent.name"
+                    keys: [name]
+                    upsert: { createdStatus: 201 }
+                    deny: [POST, PATCH]
+                    listWhere: "item._owner eq caller.oid and (not(contains(coalesce(params.filter, ''), 'environment eq')) or item._env eq at(split(params.filter, ''''), 1))"
+                    notFound: { code: ConnectionNotFound, message: "The connection '{key}' could not be found." }
+                    guard:
+                      - run: paCaller
+                      - "let(api=route.apis, conn=route.connections)"
+                      - "let(envName=coalesce(body.properties.environment.name, last(split(coalesce(body.properties.environment.id, ''), '/')), envFilter, conn._env, scopeEnvName))"
+                      - run: paEnvironmentAccess
+                      - "let(scopeEnvName=envName) | run(paApiVisible)"
+                      # Only the owner (or an administrator) reads, replaces or deletes a connection.
+                      - if: "conn ne null"
+                        then:
+                          - validate: "conn._env eq envName"
+                            status: 404
+                            code: ConnectionNotFound
+                            message: "${concat('The connection ''', conn.name, ''' could not be found in environment ''', envName, '''.')}"
+                          - validate: "isAdmin or conn._owner eq caller.oid"
+                            status: 403
+                            code: Forbidden
+                            message: "The caller does not have permission to access this connection."
+                    hooks:
+                      beforeCreate:
+                        - run: paCaller
+                        - "let(api=parent, envName=coalesce(item.properties.environment.name, last(split(coalesce(item.properties.environment.id, ''), '/')), scopeEnvName))"
+                        - validate: "envName ne null"
+                          status: 400
+                          code: EnvironmentRequired
+                          message: "The connection's environment (properties.environment) is required."
+                        - "let(requested=item.properties.connectionParameters) | run(paConnectionParameters)"
+                        - "let(me=get(concat('graph:/users/', caller.oid)), stamp=now('ms'))"
+                        - "let(needsConsent=count(filter(keys(coalesce(api.properties.connectionParameters, object())), 'prop(api.properties.connectionParameters, x).type eq ''oauthSetting''')) gt 0)"
+                        - >-
+                          set(id=concat('/providers/Microsoft.PowerApps/apis/', api.name, '/connections/', item.name),
+                            type='Microsoft.PowerApps/apis/connections',
+                            properties=object(
+                              'apiId', concat('/providers/Microsoft.PowerApps/apis/', api.name),
+                              'displayName', coalesce(item.properties.displayName, api.properties.displayName),
+                              'iconUri', api.properties.iconUri,
+                              'statuses', iif(needsConsent, array(object('status', 'Error', 'target', 'token', 'error', object('code', 'Unauthenticated', 'message', 'This connection is not authenticated.'))), array(object('status', 'Connected'))),
+                              'connectionParameters', visibleParams,
+                              'keywordsRemaining', 0,
+                              'createdBy', object('id', caller.oid, 'displayName', coalesce(me.displayName, caller.name), 'email', coalesce(me.mail, caller.upn), 'type', 'User', 'tenantId', tenant.id, 'userPrincipalName', caller.upn),
+                              'createdTime', stamp,
+                              'lastModifiedTime', stamp,
+                              'environment', object('id', concat('/providers/Microsoft.PowerApps/environments/', envName), 'name', envName),
+                              'testLinks', array(),
+                              'isDelegatedAuthConnection', false,
+                              'allowSharing', false),
+                            _api=api.name, _env=envName, _owner=caller.oid, _secrets=secretParams)
+                      afterCreate:
+                        # The runtime address of the connection: {primaryRuntimeUrl}/{connection}.
+                        - if: "api._runtimeName ne null and get(concat('connectorRuntime:/apim/', api._runtimeName)) ne null"
+                          then: "create(in=concat('connectorRuntime:/apim/', api._runtimeName, '/connections'), value=object('name', item.name, '_apiName', api.name))"
+                      # PUT on an existing connection replaces its display name and parameters (secrets only when sent).
+                      beforeUpdate:
+                        - run: paCaller
+                        - "let(api=parent, prev=item.properties, prevSecrets=item._secrets)"
+                        - "let(requested=body.properties.connectionParameters)"
+                        - if: "requested ne null"
+                          then: "run(paConnectionParameters)"
+                      afterUpdate:
+                        - >-
+                          update(entity=item, set=object('properties', merge(prev, object(
+                            'displayName', coalesce(body.properties.displayName, prev.displayName),
+                            'connectionParameters', iif(requested eq null, prev.connectionParameters, visibleParams),
+                            'lastModifiedTime', now('ms'))),
+                            '_secrets', iif(requested eq null, prevSecrets, secretParams)), merge=false)
+                      beforeDelete:
+                        - "let(api=parent)"
+                        - if: "api._runtimeName ne null"
+                          then: "delete(at=concat('connectorRuntime:/apim/', api._runtimeName, '/connections/', item.name))"
+                      afterDelete: "respond(status=200)"
+                    children:
+                      # POST …/connections/{name}/getConsentLink {redirectUrl}: where the user signs in to the
+                      # connector's identity provider (OAuth connectors).
+                      getConsentLink:
+                        action:
+                          status: 200
+                          steps:
+                            - validate: "body.redirectUrl ne null and startswith(body.redirectUrl, 'https://')"
+                              status: 400
+                              code: InvalidRedirectUrl
+                              message: "A valid https redirectUrl is required."
+                            - "let(api=get(concat('powerapps:/providers/Microsoft.PowerApps/apis/', item._api)))"
+                            - validate: "count(filter(keys(coalesce(api.properties.connectionParameters, object())), 'prop(api.properties.connectionParameters, x).type eq ''oauthSetting''')) gt 0"
+                              status: 400
+                              code: ConsentNotSupported
+                              message: "${concat('The API ''', api.name, ''' does not use OAuth; it has no consent link.')}"
+                            - "let(oauthParam=first(filter(keys(coalesce(api.properties.connectionParameters, object())), 'prop(api.properties.connectionParameters, x).type eq ''oauthSetting''')))"
+                            - "let(oauth=prop(api.properties.connectionParameters, oauthParam).oAuthSettings)"
+                            # The consent state is opaque: a one-time nonce stored with the connection (who asked, where
+                            # to go back), carried in `data` (login/firstPartyLogin) and `state` (redirect).
+                            - "let(consentState=replace(newid(), '-', ''))"
+                            - "update(entity=item, set=object('_consent', object('nonce', consentState, 'redirectUrl', body.redirectUrl, 'objectId', caller.oid, 'issued', now())))"
+                            - "let(firstParty=tolower(tostring(coalesce(oauth.properties.IsFirstParty, 'false'))) eq 'true')"
+                            # undocumented: `firstPartyLoginUri` on the Power Apps getConsentLink answer for first-party
+                            # (aadcertificate) connectors: the installer signs such a connection in silently by POSTing
+                            # {AccessToken} with an apihub token there (a client installer).
+                            # The same field is documented on the API connection consent link (ConsentLinkDefinition:
+                            # link, firstPartyLoginUri, displayName, status; learn.microsoft.com/rest/api/appservice/
+                            # connections/list-consent-links). Host/path of the URI are not published (simulated here).
+                            - >-
+                              return(merge(object('consentLink', concat('https://global.consent.azure-apim.net/login?data=', consentState), 'status', 'Unauthenticated',
+                                'displayName', coalesce(prop(api.properties.connectionParameters, oauthParam).uiDefinition.displayName, api.properties.displayName)),
+                                iif(firstParty, object('firstPartyLoginUri', concat('https://global.consent.azure-apim.net/firstPartyLogin?data=', consentState)), object())))
+              # Every connection (the flat store the api/environment views read). $filter=environment eq '{env}'.
+              connections:
+                collection: paConnection
+                keys: [name]
+                deny: [POST, PATCH, PUT, DELETE]
+                listWhere: "item._owner eq caller.oid and (not(contains(coalesce(params.filter, ''), 'environment eq')) or item._env eq at(split(params.filter, ''''), 1))"
+                notFound: { code: ConnectionNotFound, message: "The connection '{key}' could not be found." }
+
+  # The connector runtime: POST https://{geo}-002.azure-apim.net/apim/{api}/{connection}/mcp.
+  connectorRuntime:
+    hosts: ['*.azure-apim.net']
+    audiences: ['https://apihub.azure.com', 'fe053c5f-3692-4f14-aef2-ee34fc081cae']
+    # No token: the consent pages are opened by a browser and the runtime answers its own 401 (see rtCaller).
+    requireToken: false
+    annotations: false
+    resources:
+      # ---- Consent host (global.consent.azure-apim.net). undocumented: these pages are what getConsentLink's links
+      # point at; Microsoft does not publish their contract. Modelled after the documented consent flow of API
+      # connections (learn.microsoft.com/rest/api/appservice/connections/list-consent-links, confirm-consent-code) and
+      # the per-connector redirect URI https://global.consent.azure-apim.net/redirect/{connector}
+      # (learn.microsoft.com/connectors/custom-connectors/azure-active-directory-authentication).
+      #
+      # GET /login?data=…: the browser sign-in; 302 to Entra /authorize for the connector's resource, the per-connector
+      # redirect URI and the consent state.
+      login:
+        function:
+          steps:
+            - run: rtConsentHost
+            - "let(stateParam=params.data) | run(rtConsentState)"
+            - "let(resource=coalesce(oauth.properties.AzureActiveDirectoryResourceId, 'https://graph.microsoft.com'))"
+            - respond:
+                status: 302
+                headers:
+                  Location: "${concat('https://login.microsoftonline.com/', tenant.id, '/oauth2/authorize?client_id=', coalesce(oauth.clientId, ''), '&response_type=code&resource=', resource, '&redirect_uri=', coalesce(oauth.redirectUrl, concat('https://global.consent.azure-apim.net/redirect/', substring(api.name, 7))), '&state=', params.data)}"
+      # GET /redirect/{connector}?code=…&state=…: Entra's answer; the connection is signed in and the browser goes
+      # back to the redirectUrl given to getConsentLink (with ?code=, as API connections confirm consent codes).
+      redirect:
+        view:
+          type: rtApi
+          source: apim
+        keys: [name]
+        deny: [POST, PATCH, PUT, DELETE]
+        notFound: { code: ApiNotFound, message: "The API '{key}' was not found." }
+        guard:
+          - run: rtConsentHost
+          - if: "route.redirect ne null"
+            then:
+              - "let(stateParam=params.state) | run(rtConsentState)"
+              - if: "params.error ne null or trim(coalesce(params.code, '')) eq '' or substring(api.name, 7) ne route.redirect.name"
+                then:
+                  - respond:
+                      status: 302
+                      headers:
+                        Location: "${concat(consent.redirectUrl, iif(contains(consent.redirectUrl, '?'), '&', '?'), 'error=', coalesce(params.error, 'access_denied'))}"
+              - run: rtConsentDone
+              - respond:
+                  status: 302
+                  headers:
+                    Location: "${concat(consent.redirectUrl, iif(contains(consent.redirectUrl, '?'), '&', '?'), 'code=', params.code)}"
+      # POST /firstPartyLogin?data=… {AccessToken} with a bearer token for https://apihub.azure.com: signs a first-party
+      # (aadcertificate) connection in without a browser, on behalf of the user who asked for the consent link
+      # (a client installer checks only for a status below 400).
+      firstPartyLogin:
+        action:
+          status: 200
+          steps:
+            - run: rtConsentHost
+            - run: rtCaller
+            - "let(stateParam=params.data) | run(rtConsentState)"
+            - validate: "tolower(tostring(coalesce(oauth.properties.IsFirstParty, 'false'))) eq 'true'"
+              status: 400
+              code: FirstPartyLoginNotSupported
+              message: "${concat('The API ''', api.name, ''' is not a first-party connector.')}"
+            - validate: "caller.oid eq consent.objectId and caller.oid eq conn._owner"
+              status: 403
+              code: Forbidden
+              message: "The access token does not belong to the user who requested this consent."
+            - validate: "trim(coalesce(body.AccessToken, '')) ne ''"
+              status: 400
+              code: InvalidRequest
+              message: "AccessToken is required."
+            - run: rtConsentDone
+            - "return(object('status', 'Authenticated', 'connection', conn.id))"
+      apim:
+        collection: rtApi
+        keys: [name]
+        defaultChild: connections
+        deny: [GET, POST, PATCH, PUT, DELETE]
+        notFound: { code: ApiNotFound, message: "The API '{key}' was not found." }
+        guard: "run(rtCaller)"
+        children:
+          connections:
+            collection: rtConnection
+            keys: [name]
+            deny: [GET, POST, PATCH, PUT, DELETE]
+            notFound: { code: ConnectionNotFound, message: "The connection '{key}' was not found." }
+            children:
+              # The custom connector's MCP operation (x-ms-agentic-protocol mcp-streamable-1.0, operationId InvokeServer).
+              mcp:
+                action:
+                  status: 200
+                  steps:
+                    - "let(conn=get(concat('powerapps:/providers/Microsoft.PowerApps/connections/', item.name)))"
+                    - "let(api=iif(conn eq null, null, get(concat('powerapps:/providers/Microsoft.PowerApps/apis/', conn._api))))"
+                    - if: "conn eq null or api eq null or conn._api ne item._apiName"
+                      then:
+                        - respond:
+                            status: 404
+                            body: { statusCode: 404, message: Resource not found }
+                    - run: ppAdmin
+                    - validate: "conn._owner eq caller.oid or isAdmin"
+                      status: 403
+                      code: Forbidden
+                      message: "The caller does not have permission to use this connection."
+                    - "let(spec=iif(api._openapi eq null, null, parsejson(api._openapi)))"
+                    - if: "spec eq null or prop(spec.paths, '/mcp').post eq null"
+                      then:
+                        - respond:
+                            status: 404
+                            body: { statusCode: 404, message: Resource not found }
+                    - "let(scheme=coalesce(first(spec.schemes), 'https'), basePath=coalesce(spec.basePath, '/'))"
+                    - "let(base=iif(endswith(basePath, '/'), substring(basePath, 0, length(basePath) sub 1), basePath))"
+                    - "let(target=concat(scheme, '://', spec.host, base, '/mcp'))"
+                    # The api key from the connection, in the header the definition names.
+                    - "let(secName=first(filter(keys(coalesce(spec.securityDefinitions, object())), 'prop(spec.securityDefinitions, x).type eq ''apiKey'' and prop(spec.securityDefinitions, x).in eq ''header''')))"
+                    - "let(sec=iif(secName eq null, null, prop(spec.securityDefinitions, secName)))"
+                    - "let(keyHeader=iif(sec eq null, object(), object(coalesce(sec.name, 'x-api-key'), prop(conn._secrets, secName))))"
+                    - "let(forwardHeaders=merge(object('Content-Type', coalesce(contentType, 'application/json'), 'Accept', coalesce(header('Accept'), 'application/json, text/event-stream'), 'Mcp-Session-Id', header('Mcp-Session-Id'), 'MCP-Protocol-Version', header('MCP-Protocol-Version')), keyHeader))"
+                    - http:
+                        method: POST
+                        url: "${target}"
+                        headers: "${forwardHeaders}"
+                        body: "${coalesce(body, rawBody)}"
+                        timeoutSeconds: 100
+                      as: delivery
+                    - if: "delivery.status eq 0"
+                      then:
+                        - respond:
+                            status: 502
+                            body:
+                              error:
+                                code: NoResponse
+                                message: "${concat('The server did not receive a response from an upstream server. Request tracking id ''', request.requestId, '''.')}"
+                    # The backend's answer, passed through (status, content type and body as sent).
+                    - "let(ct=coalesce(delivery.contentType, 'application/json'))"
+                    - respond:
+                        status: "${delivery.status}"
+                        contentType: "${ct}"
+                        body: "${iif(contains(ct, 'json'), tojson(delivery.body), coalesce(delivery.body, ''))}"
+
+seed:
+  - "create(in='/servicePrincipals', value=object('id', 'f2c1b0a3-0000-4000-8000-0000000000b4', 'appId', '475226c6-020e-4fb2-8a90-7a972cbfc1d4', 'displayName', 'PowerApps Service', 'servicePrincipalNames', array('https://service.powerapps.com/', 'https://service.powerapps.com', '475226c6-020e-4fb2-8a90-7a972cbfc1d4'), 'appOwnerOrganizationId', 'f8cdef31-a31e-4b4a-93e4-5f571e91255a', 'oauth2PermissionScopes', array(object('id', guid('powerapps', 'user_impersonation'), 'value', 'user_impersonation', 'type', 'User', 'isEnabled', true, 'adminConsentDisplayName', 'Access the PowerApps Service API'), object('id', guid('powerapps', 'User'), 'value', 'User', 'type', 'User', 'isEnabled', true, 'adminConsentDisplayName', 'Access the PowerApps Service API as the user'))))"
+  - "create(in='/servicePrincipals', value=object('id', 'f2c1b0a3-0000-4000-8000-0000000000b5', 'appId', 'fe053c5f-3692-4f14-aef2-ee34fc081cae', 'displayName', 'Azure API Connections', 'servicePrincipalNames', array('https://apihub.azure.com', 'https://apihub.azure.com/', 'https://tokenvault.azure.net', 'fe053c5f-3692-4f14-aef2-ee34fc081cae'), 'appOwnerOrganizationId', 'f8cdef31-a31e-4b4a-93e4-5f571e91255a', 'oauth2PermissionScopes', array(object('id', guid('apihub', 'user_impersonation'), 'value', 'user_impersonation', 'type', 'User', 'isEnabled', true, 'adminConsentDisplayName', 'Access Azure API Connections'), object('id', guid('apihub', 'Runtime.All'), 'value', 'Runtime.All', 'type', 'User', 'isEnabled', true, 'adminConsentDisplayName', 'Access the connector runtime'))))"
+  # Shared (first-party) connectors the agent's add-on tools use. OAuth (aadcertificate) connections need consent.
+  - foreach: >-
+      array(
+        object('name', 'shared_office365', 'displayName', 'Office 365 Outlook', 'resource', 'https://graph.microsoft.com', 'firstParty', 'True'),
+        object('name', 'shared_office365users', 'displayName', 'Office 365 Users', 'resource', 'https://graph.microsoft.com', 'firstParty', 'True'),
+        object('name', 'shared_onedriveforbusiness', 'displayName', 'OneDrive for Business', 'resource', 'https://graph.microsoft.com', 'firstParty', 'True'),
+        object('name', 'shared_teams', 'displayName', 'Microsoft Teams', 'resource', 'https://graph.microsoft.com', 'firstParty', 'True'),
+        object('name', 'shared_todo', 'displayName', 'Microsoft To-Do (Business)', 'resource', 'https://graph.microsoft.com', 'firstParty', 'True'),
+        object('name', 'shared_workiqmcp', 'displayName', 'Work IQ MCP', 'resource', 'api://workiq.svc.cloud.microsoft', 'firstParty', 'True'))
+    as: c
+    do:
+      - "let(short=substring(c.name, 7))"
+      - >-
+        create(in='powerapps:/providers/Microsoft.PowerApps/apis', value=object(
+          'name', c.name, 'id', concat('/providers/Microsoft.PowerApps/apis/', c.name), 'type', 'Microsoft.PowerApps/apis',
+          'properties', object('displayName', c.displayName, 'iconUri', concat('https://connectoricons-prod.azureedge.net/releases/v1.0.1700/1.0.1700.3900/', short, '/icon.png'),
+            'iconBrandColor', '#0078d4', 'apiEnvironment', 'Shared', 'isCustomApi', false,
+            'connectionParameters', object('token', object('type', 'oauthSetting',
+              'oAuthSettings', object('identityProvider', 'aadcertificate', 'clientId', '7ab7862c-4c57-491e-8a45-d52a7e023983', 'scopes', array(), 'redirectMode', 'GlobalPerConnector',
+                'redirectUrl', concat('https://global.consent.azure-apim.net/redirect/', short),
+                'properties', object('IsFirstParty', c.firstParty, 'AzureActiveDirectoryResourceId', c.resource), 'customParameters', object()),
+              'uiDefinition', object('displayName', concat('Login with ', c.displayName), 'description', concat('Login with ', c.displayName), 'tooltip', 'Provide credentials', 'constraints', object('required', 'true')))),
+            'runtimeUrls', array(concat('https://unitedstates-002.azure-apim.net/apim/', short)),
+            'primaryRuntimeUrl', concat('https://unitedstates-002.azure-apim.net/apim/', short),
+            'metadata', object('source', 'marketplace', 'brandColor', '#0078d4', 'useNewApimVersion', 'true'),
+            'capabilities', array('actions'), 'tier', 'Standard', 'publisher', 'Microsoft', 'description', c.displayName),
+          '_runtimeName', short))
+      - "create(in='connectorRuntime:/apim', value=object('name', short, '_apiName', c.name))"

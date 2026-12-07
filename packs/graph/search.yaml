@@ -1,0 +1,251 @@
+# Microsoft Graph: Microsoft Search (/search/query) over mail, events, files, sites, lists, list items, Teams
+# messages, people and Copilot connector items; Copilot (Graph) connectors (/external/connections: connections,
+# schema registration, items). Ranking is the Copilot module's lexical `rank()`; KQL property restrictions in
+# queryString are applied with `kql()`. Results are security trimmed exactly like the corresponding GETs.
+permissions:
+  search:
+    read:
+      self: [Mail.Read, Mail.ReadWrite, Mail.ReadBasic, Calendars.Read, Calendars.ReadWrite, Files.Read.All, Files.ReadWrite.All, Sites.Read.All, Sites.ReadWrite.All, Chat.Read, Chat.ReadWrite, ChannelMessage.Read.All, People.Read, People.Read.All, ExternalItem.Read.All, ExternalItem.ReadWrite.All, ExternalItem.ReadWrite.OwnedBy, Acronym.Read.All, Bookmark.Read.All, QnA.Read.All]
+      other: [Mail.Read, Mail.ReadWrite, Mail.ReadBasic, Calendars.Read, Calendars.ReadWrite, Files.Read.All, Files.ReadWrite.All, Sites.Read.All, Sites.ReadWrite.All, Chat.Read, Chat.ReadWrite, ChannelMessage.Read.All, People.Read, People.Read.All, ExternalItem.Read.All, ExternalItem.ReadWrite.All, ExternalItem.ReadWrite.OwnedBy, Acronym.Read.All, Bookmark.Read.All, QnA.Read.All]
+      app: [Files.Read.All, Files.ReadWrite.All, Sites.Read.All, Sites.ReadWrite.All]
+  externalConnectors:
+    read:
+      self: [ExternalConnection.Read.All, ExternalConnection.ReadWrite.All, ExternalConnection.ReadWrite.OwnedBy]
+      other: [ExternalConnection.Read.All, ExternalConnection.ReadWrite.All, ExternalConnection.ReadWrite.OwnedBy]
+      app: [ExternalConnection.Read.All, ExternalConnection.ReadWrite.OwnedBy, ExternalConnection.ReadWrite.All]
+    write:
+      self: [ExternalConnection.ReadWrite.All, ExternalConnection.ReadWrite.OwnedBy]
+      other: [ExternalConnection.ReadWrite.All, ExternalConnection.ReadWrite.OwnedBy]
+      app: [ExternalConnection.ReadWrite.OwnedBy, ExternalConnection.ReadWrite.All]
+  externalItems:
+    read:
+      self: [ExternalItem.Read.All, ExternalItem.ReadWrite.All, ExternalItem.ReadWrite.OwnedBy]
+      other: [ExternalItem.Read.All, ExternalItem.ReadWrite.All, ExternalItem.ReadWrite.OwnedBy]
+      app: [ExternalItem.Read.All, ExternalItem.ReadWrite.OwnedBy, ExternalItem.ReadWrite.All]
+    write:
+      self: [ExternalItem.ReadWrite.All, ExternalItem.ReadWrite.OwnedBy]
+      other: [ExternalItem.ReadWrite.All, ExternalItem.ReadWrite.OwnedBy]
+      app: [ExternalItem.ReadWrite.OwnedBy, ExternalItem.ReadWrite.All]
+
+types:
+  externalConnection:
+    odataType: '#microsoft.graph.externalConnectors.externalConnection'
+    open: true
+    updateResponse: noContent
+    properties:
+      id: { type: string, required: true }
+      name: { type: string, required: true }
+      description: string
+      state: string readOnly
+      configuration: object
+    defaults:
+      state: draft
+      configuration: { authorizedAppIds: [] }
+    hooks:
+      beforeCreate:
+        - validate: "matches(input.id, '^[A-Za-z0-9]{3,32}$')"
+          status: 400
+          code: InvalidRequest
+          message: "The connection id must be 3-32 alphanumeric characters."
+
+  externalSchema:
+    odataType: '#microsoft.graph.externalConnectors.schema'
+    open: true
+
+  connectionOperation:
+    odataType: '#microsoft.graph.externalConnectors.connectionOperation'
+    open: true
+
+  externalItem:
+    odataType: '#microsoft.graph.externalConnectors.externalItem'
+    open: true
+    properties:
+      id: string
+      acl: array
+      properties: object
+      content: object
+    defaults:
+      acl: []
+      properties: {}
+      content: { type: text, value: '' }
+    hooks:
+      beforeCreate:
+        - validate: "count(coalesce(input.acl, array())) gt 0"
+          status: 400
+          code: InvalidRequest
+          message: "An external item requires at least one access control entry (acl)."
+        - validate: "count(filter(input.acl, 'contains(array(''user'', ''group'', ''everyone'', ''everyoneExceptGuests'', ''externalGroup''), x.type) and (x.accessType eq ''grant'' or x.accessType eq ''deny'')')) eq count(input.acl)"
+          status: 400
+          code: InvalidRequest
+          message: "Each acl entry needs type user|group|everyone|everyoneExceptGuests|externalGroup and accessType grant|deny."
+
+programs:
+  # Every non-deleted file in the tenant (application-permission search is not trimmed to a user).
+  allFiles:
+    - "let(files=filter(flatten(mapitems(query('/users'), 'query(concat(''/users/'', x.id, ''/drive/items''))'), mapitems(query('/groups'), 'query(concat(''/groups/'', x.id, ''/drive/items''))'), mapitems(query('/sites'), 'query(concat(''/sites/'', x.id, ''/drive/items''))')), 'x.root eq null and x.deleted eq null'))"
+
+  # Builds `pool` (with `_kind`) for the entity types in `types`, security-trimmed to the caller.
+  searchPool:
+    - "let(pool=array())"
+    - if: "contains(types, 'message')"
+      then: "assign(pool=flatten(pool, mapitems(query(concat('/users/', caller.oid, '/messages')), 'merge(x, object(''_kind'', ''message''))')))"
+    - if: "contains(types, 'event')"
+      then: "assign(pool=flatten(pool, mapitems(query(concat('/users/', caller.oid, '/events')), 'merge(x, object(''_kind'', ''event''))')))"
+    - if: "contains(types, 'driveItem')"
+      then:
+        - if: "caller.isAppOnly eq true"
+          then: "run(allFiles)"
+          else: "run(visibleFiles)"
+        - "assign(pool=flatten(pool, mapitems(files, 'merge(x, object(''_kind'', ''driveItem''))')))"
+    - if: "contains(types, 'site')"
+      then: "assign(pool=flatten(pool, mapitems(query('/sites'), 'merge(x, object(''_kind'', ''site''))')))"
+    - if: "contains(types, 'list') or contains(types, 'listItem')"
+      then:
+        - foreach: "query('/sites')"
+          as: s
+          do:
+            - foreach: "query(concat('/sites/', s.id, '/lists'))"
+              as: l
+              do:
+                - "assign(pool=append(pool, merge(l, object('_kind', 'list'))), when=contains(types, 'list'))"
+                - "assign(pool=flatten(pool, mapitems(query(concat('/sites/', s.id, '/lists/', l.id, '/items')), 'merge(x, object(''_kind'', ''listItem''))')), when=contains(types, 'listItem'))"
+    - if: "contains(types, 'chatMessage')"
+      then:
+        - foreach: "filter(query('/chats'), 'contains(x._memberIds, caller.oid)')"
+          as: c
+          do: "assign(pool=flatten(pool, mapitems(query(concat('/chats/', c.id, '/messages')), 'merge(x, object(''_kind'', ''chatMessage''))')))"
+    - if: "contains(types, 'person')"
+      then: "assign(pool=flatten(pool, mapitems(query('/users'), 'merge(x, object(''_kind'', ''person''))')))"
+    - if: "contains(types, 'externalItem')"
+      then:
+        # contentSources (e.g. /external/connections/contosokb) scopes the connections; default: all of them.
+        - "let(sources=coalesce(contentSources, array()))"
+        - "let(aceEveryone='everyone', aceEveryoneExceptGuests='everyoneExceptGuests', aceGrant='grant', aceDeny='deny')"
+        - "let(callerGroups=select(filter(query('/groups'), 'contains(coalesce(x._members, array()), caller.oid) or contains(coalesce(x._owners, array()), caller.oid)'), 'id'))"
+        - foreach: "filter(query('/external/connections'), 'count(sources) eq 0 or contains(sources, concat(''/external/connections/'', x.id))')"
+          as: c
+          do:
+            # ACL trimming: visible when an ACE grants everyone, the caller or one of the caller's groups, and no ACE denies.
+            - "let(granted=filter(query(concat('/external/connections/', c.id, '/items')), 'caller.isAppOnly eq true or caller.isSystem eq true or (count(filter(coalesce(x.acl, array()), ''(a.type eq aceEveryone or a.type eq aceEveryoneExceptGuests or a.value eq caller.oid or contains(callerGroups, a.value)) and a.accessType eq aceGrant'', ''a'')) gt 0 and count(filter(coalesce(x.acl, array()), ''(a.value eq caller.oid or contains(callerGroups, a.value)) and a.accessType eq aceDeny'', ''a'')) eq 0)'))"
+            - "assign(pool=flatten(pool, mapitems(granted, 'merge(x, object(''_kind'', ''externalItem'', ''_connectionId'', c.id))')))"
+
+  # KQL in queryString: free terms rank, property restrictions (Author:, FileType:, ...) filter.
+  searchRank:
+    - "let(kqlMap=object('Author', 'createdBy.user.displayName', 'FileType', '_extension', 'FileExtension', '_extension', 'Filename', 'name', 'Title', 'name', 'Path', 'webUrl', 'LastModifiedTime', 'lastModifiedDateTime', 'ModifiedBy', 'lastModifiedBy.user.displayName', 'Subject', 'subject', 'From', 'from.emailAddress.address', 'IsRead', 'isRead', 'HasAttachments', 'hasAttachments'))"
+    - "let(hasKql=matches(q, '[A-Za-z]+(:|>=|<=|<>|>|<|=)'))"
+    - "let(ranked=iif(hasKql, mapitems(filter(pool, 'kql(x, q, kqlMap)'), 'merge(x, object(''_score'', 1))'), rank(pool, replace(q, '\"', ''), array('subject^3', 'name^3', 'displayName^3', 'title^2', 'body', '_content', 'description', 'fields', 'properties', 'content.value', 'jobTitle', 'department'), 1000)))"
+
+  # Per entity type: the delegated permissions that unlock it (any one of them), and the combinations Graph accepts.
+  searchEntityRules:
+    - "let(typePermissions=object('message', array('Mail.Read', 'Mail.ReadWrite'), 'event', array('Calendars.Read', 'Calendars.ReadWrite'), 'chatMessage', array('Chat.Read', 'Chat.ReadWrite', 'ChannelMessage.Read.All'), 'drive', array('Files.Read.All', 'Files.ReadWrite.All', 'Sites.Read.All', 'Sites.ReadWrite.All'), 'driveItem', array('Files.Read.All', 'Files.ReadWrite.All', 'Sites.Read.All', 'Sites.ReadWrite.All'), 'list', array('Sites.Read.All', 'Sites.ReadWrite.All'), 'listItem', array('Sites.Read.All', 'Sites.ReadWrite.All'), 'site', array('Sites.Read.All', 'Sites.ReadWrite.All'), 'externalItem', array('ExternalItem.Read.All', 'ExternalItem.ReadWrite.All', 'ExternalItem.ReadWrite.OwnedBy'), 'person', array('People.Read', 'People.Read.All'), 'acronym', array('Acronym.Read.All'), 'bookmark', array('Bookmark.Read.All'), 'qna', array('QnA.Read.All')))"
+    - "let(typeGroups=object('message', 'message', 'event', 'event', 'chatMessage', 'chatMessage', 'person', 'person', 'drive', 'content', 'driveItem', 'content', 'list', 'content', 'listItem', 'content', 'site', 'content', 'externalItem', 'content', 'acronym', 'answers', 'bookmark', 'answers', 'qna', 'answers'))"
+    - "let(appTypes=array('drive', 'driveItem', 'list', 'listItem', 'site'))"
+
+services:
+  graph:
+    resources:
+      search:
+        permissions: search
+        children:
+          query:
+            action:
+              access: read
+              status: 200
+              steps:
+                - validate: "count(coalesce(body.requests, array())) gt 0"
+                  status: 400
+                  code: BadRequest
+                  message: "SearchRequest Invalid (Requests must not be empty)"
+                - run: searchEntityRules
+                - "let(granted=iif(caller.isAppOnly eq true, caller.roles, caller.scopes))"
+                - "let(results=array())"
+                - foreach: "body.requests"
+                  as: req
+                  do:
+                    - validate: "req.query.queryString ne null and length(trim(req.query.queryString)) gt 0"
+                      status: 400
+                      code: BadRequest
+                      message: "SearchRequest Invalid (Query string is required)"
+                    - "let(types=coalesce(req.entityTypes, array('driveItem')))"
+                    - foreach: "types"
+                      as: t
+                      do:
+                        - validate: "has(typePermissions, t)"
+                          status: 400
+                          code: BadRequest
+                          message: "${concat('SearchRequest Invalid (Requested entity type ', t, ' is not supported)')}"
+                        - validate: "caller.isSystem eq true or caller.isAppOnly ne true or contains(appTypes, t)"
+                          status: 403
+                          code: Forbidden
+                          message: "${concat('Searching ', t, ' is not supported with application permissions.')}"
+                        - validate: "caller.isSystem eq true or count(filter(prop(typePermissions, t), 'contains(granted, x)')) gt 0"
+                          status: 403
+                          code: Forbidden
+                          message: "${concat('Access to ', t, ' in Graph API requires the following permissions: ', join(prop(typePermissions, t), ' or '), '. However, the application only has granted the following permissions: ', join(granted, ', '))}"
+                    - validate: "count(distinct(mapitems(types, 'prop(typeGroups, x)'))) eq 1"
+                      status: 400
+                      code: BadRequest
+                      message: "${concat('SearchRequest Invalid (This entity type combination is not supported: ', join(types, ', '), ')')}"
+                    - validate: "caller.isAppOnly ne true or req.region ne null"
+                      status: 400
+                      code: BadRequest
+                      message: "SearchRequest Invalid (Region is required when request with application permission.)"
+                    - "let(mailOrCalendar=contains(types, 'message') or contains(types, 'event'))"
+                    - validate: "coalesce(req.from, 0) ge 0 and coalesce(req.size, 25) ge 1 and coalesce(req.size, 25) le 1000"
+                      status: 400
+                      code: BadRequest
+                      message: "SearchRequest Invalid (from must be >= 0 and size between 1 and 1000)"
+                    - "let(q=req.query.queryString, skip=coalesce(req.from, 0), size=iif(mailOrCalendar, min(coalesce(req.size, 25), 25), coalesce(req.size, 25)), contentSources=req.contentSources)"
+                    - "run(searchPool) | run(searchRank)"
+                    - "let(page=take(skipitems(ranked, skip), size))"
+                    - "let(hits=array())"
+                    - foreach: "page"
+                      as: x
+                      do:
+                        - "let(odataType=concat('#microsoft.graph.', iif(x._kind eq 'externalItem', 'externalConnectors.externalItem', x._kind)))"
+                        - "let(summary=coalesce(first(select(extracts(x, q, array('subject', 'name', 'body', '_content', 'content.value', 'description'), 1), 'text')), preview(x.body), ''))"
+                        - "let(hit=object('hitId', x.id, 'rank', skip add index add 1, 'summary', summary, 'resource', merge(omit(x, '_score', '_kind'), object('@odata.type', odataType))))"
+                        - "assign(hits=append(hits, iif(x._kind eq 'externalItem', merge(hit, object('contentSource', concat('/external/connections/', x._connectionId))), hit)))"
+                    - "assign(results=append(results, object('searchTerms', split(q, ' '), 'hitsContainers', array(object('hits', hits, 'total', count(ranked), 'moreResultsAvailable', count(ranked) gt skip add size)))))"
+                - "return(object('value', results))"
+
+      external:
+        permissions: externalConnectors
+        children:
+          connections:
+            collection: externalConnection
+            children:
+              # PATCH .../schema registers (or updates) the schema asynchronously: 202 + Location of a connectionOperation.
+              schema:
+                alias: "${iif(request.method eq 'PATCH', 'registerSchema', 'schemaDocument')}"
+              schemaDocument:
+                contextName: schema
+                singleton: externalSchema
+              registerSchema:
+                contextName: schema
+                action:
+                  method: PATCH
+                  access: write
+                  status: 202
+                  steps:
+                    - validate: "body.baseType eq 'microsoft.graph.externalItem' and count(coalesce(body.properties, array())) gt 0"
+                      status: 400
+                      code: InvalidRequest
+                      message: "A schema needs baseType 'microsoft.graph.externalItem' and at least one property."
+                    - validate: "count(filter(body.properties, 'x.name ne null and x.type ne null')) eq count(body.properties)"
+                      status: 400
+                      code: InvalidRequest
+                      message: "Every schema property needs a name and a type."
+                    - "let(existingSchema=get(concat('/external/connections/', item.id, '/schemaDocument')))"
+                    - "update(entity=existingSchema, set=object('baseType', body.baseType, 'properties', body.properties), merge=false, when=existingSchema ne null)"
+                    - "create(in=concat('/external/connections/', item.id, '/schemaDocument'), value=object('baseType', body.baseType, 'properties', body.properties), when=existingSchema eq null)"
+                    - "create(in=concat('/external/connections/', item.id, '/operations'), value=object('status', 'completed', 'error', null), as='op')"
+                    - "update(entity=item, set=object('state', 'ready'))"
+                    - "respond(status=202, headers=object('Location', concat('https://graph.microsoft.com/v1.0/external/connections/', item.id, '/operations/', op.id)))"
+              items:
+                collection: externalItem
+                permissions: externalItems
+                upsert: { createdStatus: 200 }
+              operations:
+                collection: connectionOperation
+                deny: [POST, PATCH, DELETE]

@@ -1,0 +1,734 @@
+# Microsoft Graph: directory (users, groups, organization, domains, directory objects).
+permissions:
+  users:
+    deny: { code: Authorization_RequestDenied, message: Insufficient privileges to complete the operation. }
+    # User.ReadBasic.All reads only the basic profile of users (permissions reference: displayName, givenName, id,
+    # mail, photo, securityIdentifier, surname, userPrincipalName).
+    restrict:
+      - permissions: [User.ReadBasic.All]
+        only: [displayName, givenName, id, mail, photo, securityIdentifier, surname, userPrincipalName]
+    read:
+      self: [User.Read, User.ReadWrite, User.ReadBasic.All, User.Read.All, User.ReadWrite.All, Directory.Read.All, Directory.ReadWrite.All]
+      other: [User.ReadBasic.All, User.Read.All, User.ReadWrite.All, Directory.Read.All, Directory.ReadWrite.All]
+      app: [User.Read.All, User.ReadWrite.All, Directory.Read.All, Directory.ReadWrite.All]
+    write:
+      self: [User.ReadWrite, User.ReadWrite.All, Directory.ReadWrite.All]
+      other: [User.ReadWrite.All, Directory.ReadWrite.All]
+      app: [User.ReadWrite.All, Directory.ReadWrite.All]
+  groups:
+    read:
+      self: [Group.Read.All, Group.ReadWrite.All, GroupMember.Read.All, GroupMember.ReadWrite.All, Directory.Read.All, Directory.ReadWrite.All]
+      other: [Group.Read.All, Group.ReadWrite.All, GroupMember.Read.All, GroupMember.ReadWrite.All, Directory.Read.All, Directory.ReadWrite.All]
+      app: [Group.Read.All, Group.ReadWrite.All, GroupMember.Read.All, GroupMember.ReadWrite.All, Directory.Read.All, Directory.ReadWrite.All]
+    write:
+      self: [Group.ReadWrite.All, GroupMember.ReadWrite.All, Directory.ReadWrite.All]
+      other: [Group.ReadWrite.All, GroupMember.ReadWrite.All, Directory.ReadWrite.All]
+      app: [Group.ReadWrite.All, GroupMember.ReadWrite.All, Directory.ReadWrite.All]
+  # Get organization: User.Read is the least privileged delegated permission (Graph docs).
+  organization:
+    read:
+      self: [User.Read, Organization.Read.All, Organization.ReadWrite.All, Directory.Read.All, Directory.ReadWrite.All]
+      other: [User.Read, Organization.Read.All, Organization.ReadWrite.All, Directory.Read.All, Directory.ReadWrite.All]
+      app: [Organization.Read.All, Organization.ReadWrite.All, Directory.Read.All, Directory.ReadWrite.All]
+    write:
+      other: [Organization.ReadWrite.All]
+      app: [Organization.ReadWrite.All]
+  # List/get domains: Domain.Read.All (least privileged), Directory.Read.All, Domain.ReadWrite.All, Directory.ReadWrite.All.
+  domains:
+    read:
+      self: [Domain.Read.All, Domain.ReadWrite.All, Directory.Read.All, Directory.ReadWrite.All]
+      other: [Domain.Read.All, Domain.ReadWrite.All, Directory.Read.All, Directory.ReadWrite.All]
+      app: [Domain.Read.All, Domain.ReadWrite.All, Directory.Read.All, Directory.ReadWrite.All]
+    write:
+      other: [Domain.ReadWrite.All, Directory.ReadWrite.All]
+      app: [Domain.ReadWrite.All, Directory.ReadWrite.All]
+  # List subscribedSkus: LicenseAssignment.Read.All is the least privileged permission.
+  subscribedSkus:
+    read:
+      self: [LicenseAssignment.Read.All, LicenseAssignment.ReadWrite.All, Organization.Read.All, Organization.ReadWrite.All, Directory.Read.All, Directory.ReadWrite.All]
+      other: [LicenseAssignment.Read.All, LicenseAssignment.ReadWrite.All, Organization.Read.All, Organization.ReadWrite.All, Directory.Read.All, Directory.ReadWrite.All]
+      app: [LicenseAssignment.Read.All, LicenseAssignment.ReadWrite.All, Organization.Read.All, Organization.ReadWrite.All, Directory.Read.All, Directory.ReadWrite.All]
+  # user: assignLicense.
+  licenseAssignment:
+    deny: { code: Authorization_RequestDenied, message: Insufficient privileges to complete the operation. }
+    write:
+      self: [LicenseAssignment.ReadWrite.All, User.ReadWrite.All, Directory.ReadWrite.All]
+      other: [LicenseAssignment.ReadWrite.All, User.ReadWrite.All, Directory.ReadWrite.All]
+      app: [LicenseAssignment.ReadWrite.All, User.ReadWrite.All, Directory.ReadWrite.All]
+  # user-list-memberof / user-list-transitivememberof: User.Read for the signed-in user's own memberships, User.Read.All
+  # for another user's; GroupMember.Read.All, Group.Read.All and the Directory permissions read either.
+  memberOf:
+    read:
+      self: [User.Read, User.ReadWrite, User.Read.All, User.ReadWrite.All, GroupMember.Read.All, GroupMember.ReadWrite.All, Group.Read.All, Group.ReadWrite.All, Directory.Read.All, Directory.ReadWrite.All]
+      other: [User.Read.All, User.ReadWrite.All, GroupMember.Read.All, GroupMember.ReadWrite.All, Group.Read.All, Group.ReadWrite.All, Directory.Read.All, Directory.ReadWrite.All]
+      app: [GroupMember.Read.All, GroupMember.ReadWrite.All, Group.Read.All, Group.ReadWrite.All, Directory.Read.All, Directory.ReadWrite.All]
+
+types:
+  directoryObject:
+    odataType: '#microsoft.graph.directoryObject'
+    open: true
+    properties:
+      id: string readOnly
+      deletedDateTime: datetime readOnly
+
+  user:
+    base: directoryObject
+    principal: true
+    odataType: '#microsoft.graph.user'
+    # Closed: the complete v1.0 user property set (learn.microsoft.com resources/user), so unknown properties in
+    # $select/$filter and writes are a 400 like Graph. Read-only per the docs: marked readOnly.
+    open: false
+    # Update user: 204 No Content.
+    updateResponse: noContent
+    properties:
+      aboutMe: string
+      accountEnabled: boolean
+      ageGroup: string
+      # Licences change through assignLicense only.
+      assignedLicenses: array readOnly
+      assignedPlans: array readOnly
+      birthday: datetime
+      businessPhones: array
+      city: string
+      companyName: string
+      consentProvidedForMinor: string
+      country: string
+      createdDateTime: datetime readOnly
+      creationType: string readOnly
+      customSecurityAttributes: object
+      department: string
+      displayName: { type: string, required: true }
+      employeeHireDate: datetime
+      employeeLeaveDateTime: datetime
+      employeeId: string
+      employeeOrgData: object
+      employeeType: string
+      externalUserState: string
+      externalUserStateChangeDateTime: datetime
+      faxNumber: string
+      givenName: string
+      hireDate: datetime
+      identities: array
+      imAddresses: array readOnly
+      interests: array
+      isManagementRestricted: boolean readOnly
+      isResourceAccount: boolean
+      jobTitle: string
+      lastPasswordChangeDateTime: datetime
+      legalAgeGroupClassification: string readOnly
+      licenseAssignmentStates: array readOnly
+      mail: string
+      mailboxSettings: object
+      mailNickname: string
+      mobilePhone: string
+      mySite: string
+      officeLocation: string
+      onPremisesDistinguishedName: string readOnly
+      onPremisesDomainName: string readOnly
+      onPremisesExtensionAttributes: object
+      onPremisesImmutableId: string
+      onPremisesLastSyncDateTime: datetime readOnly
+      onPremisesProvisioningErrors: array
+      onPremisesSamAccountName: string readOnly
+      onPremisesSecurityIdentifier: string readOnly
+      onPremisesSyncEnabled: boolean readOnly
+      onPremisesUserPrincipalName: string readOnly
+      otherMails: array
+      passwordPolicies: string
+      passwordProfile: object
+      pastProjects: array
+      postalCode: string
+      preferredDataLocation: string
+      preferredLanguage: string
+      preferredName: string
+      provisionedPlans: array readOnly
+      proxyAddresses: array readOnly
+      refreshTokensValidFromDateTime: datetime readOnly
+      responsibilities: array
+      schools: array
+      securityIdentifier: string readOnly
+      serviceProvisioningErrors: array
+      showInAddressList: boolean
+      signInActivity: object readOnly
+      signInSessionsValidFromDateTime: datetime readOnly
+      skills: array
+      state: string
+      streetAddress: string
+      surname: string
+      usageLocation: string
+      userPrincipalName: { type: string, required: true }
+      userType: string
+    # $expand-only navigation properties (user-list-manager: GET /users/{id}?$expand=manager($select=...)), backed by
+    # the same `_managerId` reference as the /manager and /directReports routes.
+    navigation:
+      manager: "iif(item._managerId eq null, null, merge(object('@odata.type', '#microsoft.graph.user'), omit(get(concat('/users/', coalesce(item._managerId, '-'))))))"
+      directReports: "mapitems(filter(query('/users'), 'x._managerId eq item.id'), 'merge(object(''@odata.type'', ''#microsoft.graph.user''), omit(r))', 'r')"
+    defaults:
+      accountEnabled: true
+      assignedLicenses: []
+      assignedPlans: []
+      businessPhones: []
+      preferredLanguage: en-US
+      createdDateTime: ${now()}
+      mail: ${coalesce(input.mail, input.userPrincipalName)}
+    hooks:
+      beforeCreate:
+        - validate: "matches(input.userPrincipalName, '^[^@\\s]+@[^@\\s]+$')"
+          status: 400
+          code: Request_BadRequest
+          message: "Property userPrincipalName has an invalid value."
+        # Create user: accountEnabled, displayName, mailNickname, passwordProfile and userPrincipalName are required.
+        - validate: "caller.isSystem eq true or (input.accountEnabled ne null and input.mailNickname ne null and input.passwordProfile.password ne null)"
+          status: 400
+          code: Request_BadRequest
+          message: "Invalid value specified for property 'accountEnabled', 'mailNickname' or 'passwordProfile' of resource 'User'."
+        # The UPN suffix must be one of the tenant's verified domains.
+        - validate: "caller.isSystem eq true or lookup('/domains', 'id', last(split(input.userPrincipalName, '@'))).isVerified eq true"
+          status: 400
+          code: Request_BadRequest
+          message: "The domain portion of the userPrincipalName property is invalid. You must use one of the verified domain names in your organization."
+        - validate: "count(where('/users', 'userPrincipalName', input.userPrincipalName)) eq 0"
+          status: 400
+          code: Request_BadRequest
+          message: "Another object with the same value for property userPrincipalName already exists."
+        # Passwords from passwordProfile go into a hidden field (never returned) for Entra ROPC sign-in.
+        - "set(_password=input.passwordProfile.password, when=input.passwordProfile ne null) | unset(passwordProfile)"
+      # Every new user gets a provisioned mailbox, calendar, OneDrive and To Do list (see `programs`).
+      afterCreate: "let(u=item) | run(provisionUser)"
+      # Deleting a user removes it from every group (members, owners) and from its reports' manager reference.
+      afterDelete:
+        - foreach: "filter(query('/groups'), 'contains(coalesce(x._members, array()), item.id) or contains(coalesce(x._owners, array()), item.id)')"
+          as: g
+          do: "update(entity=g, set=object('_members', filter(coalesce(g._members, array()), 'x ne item.id'), '_owners', filter(coalesce(g._owners, array()), 'x ne item.id')))"
+        - foreach: "filter(query('/users'), 'x._managerId eq item.id')"
+          as: report
+          do: "update(entity=report, set=object('_managerId', null))"
+        # ...and its Microsoft Entra role assignments (packs/graph/rolemanagement.yaml).
+        - foreach: "filter(query('/roleManagement/directory/roleAssignments'), 'x.principalId eq item.id')"
+          as: heldAssignment
+          do: "delete(entity=heldAssignment)"
+
+  group:
+    base: directoryObject
+    odataType: '#microsoft.graph.group'
+    # Closed: the complete v1.0 group property set (learn.microsoft.com resources/group). Read-only per the docs: readOnly.
+    open: false
+    # Update group: 204 No Content.
+    updateResponse: noContent
+    properties:
+      accessType: string
+      allowExternalSenders: boolean
+      assignedLabels: array
+      assignedLicenses: array readOnly
+      autoSubscribeNewMembers: boolean
+      classification: string
+      createdDateTime: datetime readOnly
+      description: string
+      displayName: { type: string, required: true }
+      expirationDateTime: datetime readOnly
+      groupTypes: array
+      hasMembersWithLicenseErrors: boolean
+      hideFromAddressLists: boolean
+      hideFromOutlookClients: boolean
+      isArchived: boolean
+      isAssignableToRole: boolean
+      isFavorite: boolean
+      isManagementRestricted: boolean readOnly
+      isSubscribedByMail: boolean
+      licenseProcessingState: string readOnly
+      mail: string readOnly
+      mailEnabled: boolean
+      mailNickname: string
+      membershipRule: string
+      membershipRuleProcessingState: string
+      onPremisesDomainName: string readOnly
+      onPremisesExtensionAttributes: object
+      onPremisesLastSyncDateTime: datetime readOnly
+      onPremisesNetBiosName: string readOnly
+      onPremisesProvisioningErrors: array
+      onPremisesSamAccountName: string readOnly
+      onPremisesSecurityIdentifier: string readOnly
+      onPremisesSyncEnabled: boolean readOnly
+      preferredDataLocation: string
+      preferredLanguage: string
+      proxyAddresses: array readOnly
+      renewedDateTime: datetime readOnly
+      resourceBehaviorOptions: array
+      resourceProvisioningOptions: array
+      securityEnabled: boolean
+      securityIdentifier: string readOnly
+      serviceProvisioningErrors: array
+      theme: string
+      uniqueName: string
+      unseenConversationsCount: integer
+      unseenCount: integer
+      unseenMessagesCount: integer
+      visibility: { type: string, enum: [Public, Private, HiddenMembership] }
+      # Create-time relationships (POST /groups): bound to the members/owners, never stored as properties.
+      members@odata.bind: array
+      owners@odata.bind: array
+    defaults:
+      groupTypes: []
+      securityEnabled: true
+      mailEnabled: false
+      visibility: Private
+      createdDateTime: ${now()}
+      mail: "${iif(input.mailEnabled eq true, concat(input.mailNickname, '@', tenant.domain), null)}"
+      resourceProvisioningOptions: []
+    hooks:
+      beforeCreate:
+        - let:
+            memberIds: "${filter(mapitems(coalesce(prop(input, 'members@odata.bind'), array()), 'last(split(replace(replace(x, '''''''', ''/''), '')'', ''''), ''/''))'), 'get(concat(''/users/'', x)) ne null')}"
+            ownerIds: "${filter(mapitems(coalesce(prop(input, 'owners@odata.bind'), array()), 'last(split(replace(replace(x, '''''''', ''/''), '')'', ''''), ''/''))'), 'get(concat(''/users/'', x)) ne null')}"
+        # A delegated (non-admin) caller who names no owners becomes the owner (Graph: create group).
+        - "let(ownerIds=iif(count(ownerIds) eq 0 and count(coalesce(item._owners, array())) eq 0 and caller.isAppOnly ne true and caller.isSystem ne true and caller.oid ne null, array(caller.oid), ownerIds))"
+        - "set(_members=distinct(concat(coalesce(item._members, array()), memberIds)), _owners=distinct(concat(coalesce(item._owners, array()), ownerIds)))"
+        - unset: [members@odata.bind, owners@odata.bind]
+      # Microsoft 365 (Unified) groups get a group drive (team site document library) and a group calendar.
+      afterCreate:
+        - if: "contains(item.groupTypes, 'Unified')"
+          then:
+            - "create(in='/groups/${item.id}/drive', value=object('id', concat('b!', hash(item.id)), 'name', 'Documents', 'driveType', 'documentLibrary', 'owner', object('group', object('id', item.id, 'displayName', item.displayName))))"
+            - "let(driveUrl=concat('https://contoso.sharepoint.com/sites/', coalesce(item.mailNickname, item.id), '/Shared%20Documents'))"
+            - "create(in='/groups/${item.id}/drive/items', value=object('id', concat(item.id, '-root'), '_wellKnown', 'root', 'name', 'root', 'folder', object('childCount', 0), 'root', object(), 'webUrl', driveUrl, 'parentReference', object('driveId', concat('b!', hash(item.id)), 'driveType', 'documentLibrary'), '_itemsPath', concat('/groups/', item.id, '/drive/items'), '_driveWebUrl', driveUrl))"
+            - "create(in='/groups/${item.id}/calendar', value=object('id', concat(item.id, '-calendar'), 'name', 'Calendar'))"
+      # Deleting a team-enabled group deletes its team too (delete is idempotent if the team went first).
+      afterDelete:
+        - "delete(at='/teams/${item.id}')"
+
+  directoryReference:
+    odataType: '#microsoft.graph.directoryObject'
+    open: true
+    properties:
+      id: string
+
+  organization:
+    base: directoryObject
+    odataType: '#microsoft.graph.organization'
+    updateResponse: noContent
+
+  domain:
+    odataType: '#microsoft.graph.domain'
+    open: true
+    updateResponse: noContent
+    properties:
+      id: string
+      isDefault: boolean
+      isInitial: boolean
+      isVerified: boolean
+      authenticationType: string
+      supportedServices: array
+
+  # Profile photo: provisioned without content (GET is 404 ImageNotFound until a photo is uploaded to $value).
+  profilePhoto:
+    odataType: '#microsoft.graph.profilePhoto'
+    open: true
+    properties:
+      id: string readOnly
+      height: integer
+      width: integer
+      # coalesce() returns a copy: a computed value must not be the stored node itself.
+      '@odata.mediaContentType': { type: string, computed: "coalesce(item._contentType, null)" }
+    hooks:
+      beforeUpdate: "set(_contentType=coalesce(contentType, 'image/jpeg'), when=changes._content ne null)"
+
+  licenseDetails:
+    odataType: '#microsoft.graph.licenseDetails'
+    open: true
+
+  # A commercial subscription of the tenant. consumedUnits is the number of users holding the licence.
+  subscribedSku:
+    odataType: '#microsoft.graph.subscribedSku'
+    open: true
+    properties:
+      id: string readOnly
+      skuId: string
+      skuPartNumber: string
+      consumedUnits: { type: integer, computed: "count(filter(query('/users'), 'contains(select(coalesce(x.assignedLicenses, array()), ''skuId''), item.skuId)'))" }
+
+programs:
+  # Called with `u` = the new user. Each mailbox/drive/... is a create in the same Kleisli chain:
+  # if any step fails, the remaining steps do not run and the error becomes the response.
+  provisionUser:
+    - foreach: "array('inbox', 'drafts', 'sentitems', 'deleteditems', 'junkemail', 'archive', 'outbox')"
+      as: f
+      do: "create(in='/users/${u.id}/mailFolders', value=object('id', concat(u.id, '-', f), 'displayName', iif(f eq 'inbox', 'Inbox', iif(f eq 'sentitems', 'Sent Items', iif(f eq 'deleteditems', 'Deleted Items', iif(f eq 'junkemail', 'Junk Email', iif(f eq 'drafts', 'Drafts', iif(f eq 'outbox', 'Outbox', 'Archive')))))), 'wellKnownName', f))"
+    - "create(in='/users/${u.id}/mailboxSettings', value=object('timeZone', 'W. Europe Standard Time', 'language', object('locale', 'en-US', 'displayName', 'English (United States)'), 'automaticRepliesSetting', object('status', 'disabled')))"
+    - "create(in='/users/${u.id}/calendars', value=object('id', concat(u.id, '-calendar'), 'name', 'Calendar', 'isDefaultCalendar', true, 'canEdit', true, '_wellKnown', 'default', 'owner', object('name', u.displayName, 'address', u.mail)))"
+    - "create(in='/users/${u.id}/drive', value=object('id', concat('b!', hash(u.id)), 'name', 'OneDrive', 'driveType', 'business', 'owner', object('user', object('id', u.id, 'displayName', u.displayName)), 'quota', object('total', 1099511627776, 'used', 0, 'state', 'normal')))"
+    - "let(driveUrl=concat('https://contoso-my.sharepoint.com/personal/', replace(replace(u.userPrincipalName, '@', '_'), '.', '_'), '/Documents'))"
+    - "create(in='/users/${u.id}/drive/items', value=object('id', concat(u.id, '-root'), '_wellKnown', 'root', 'name', 'root', 'folder', object('childCount', 0), 'root', object(), 'webUrl', driveUrl, 'parentReference', object('driveId', concat('b!', hash(u.id)), 'driveType', 'business'), '_itemsPath', concat('/users/', u.id, '/drive/items'), '_driveWebUrl', driveUrl))"
+    - "create(in='/users/${u.id}/todo/lists', value=object('id', concat(u.id, '-tasks'), 'displayName', 'Tasks', 'isOwner', true, 'wellknownListName', 'defaultList'))"
+    - "create(in='/users/${u.id}/presence', value=object('id', u.id, 'availability', 'Available', 'activity', 'Available'))"
+    - "create(in='/users/${u.id}/teamwork', value=object('id', u.id, 'locale', 'en-US', 'region', 'EMEA'))"
+    - "create(in='/users/${u.id}/photo', value=object('id', 'default', 'height', 240, 'width', 240))"
+
+  # user: assignLicense. `licensee` gains `addLicenses` ([{skuId, disabledPlans}]) and loses `removeLicenses` ([skuId]).
+  # assignedLicenses, assignedPlans and /users/{id}/licenseDetails follow from the tenant's subscribedSkus.
+  assignLicenses:
+    - validate: "addLicenses ne null and removeLicenses ne null"
+      status: 400
+      code: Request_BadRequest
+      message: "The addLicenses and removeLicenses parameters are both required; either can be an empty collection."
+    - "let(held=coalesce(licensee.assignedLicenses, array()))"
+    - foreach: "removeLicenses"
+      as: removedSku
+      do:
+        - validate: "contains(select(held, 'skuId'), removedSku)"
+          status: 400
+          code: Request_BadRequest
+          message: "User does not have a corresponding license."
+    - foreach: "addLicenses"
+      as: added
+      do:
+        - "let(sku=first(filterby(query('/subscribedSkus'), 'skuId', coalesce(added.skuId, '-'))))"
+        - validate: "sku ne null"
+          status: 400
+          code: Request_BadRequest
+          message: "${concat('License ', coalesce(added.skuId, ''), ' does not correspond to a valid company License.')}"
+        - validate: "licensee.usageLocation ne null"
+          status: 400
+          code: Request_BadRequest
+          message: "License assignment cannot be done for user with invalid usage location."
+        - validate: "contains(select(held, 'skuId'), added.skuId) or count(filter(query('/users'), 'contains(select(coalesce(x.assignedLicenses, array()), ''skuId''), added.skuId)')) lt sku.prepaidUnits.enabled"
+          status: 400
+          code: Request_BadRequest
+          message: "${concat('Subscription with SKU ', added.skuId, ' does not have any available licenses.')}"
+    - "let(kept=filter(held, 'not(contains(removeLicenses, x.skuId)) and not(contains(select(addLicenses, ''skuId''), x.skuId))'))"
+    - "let(assigned=flatten(kept, mapitems(addLicenses, 'object(''disabledPlans'', coalesce(x.disabledPlans, array()), ''skuId'', x.skuId)')))"
+    - "let(plans=array(), details=array())"
+    - foreach: "assigned"
+      as: lic
+      do:
+        - "let(sku=first(filterby(query('/subscribedSkus'), 'skuId', lic.skuId)))"
+        # assignedPlans: the plans in force. licenseDetails: every plan of the licence, the disabled ones marked.
+        - "assign(plans=flatten(plans, mapitems(filter(sku.servicePlans, 'not(contains(lic.disabledPlans, x.servicePlanId))'), 'object(''assignedDateTime'', now(), ''capabilityStatus'', ''Enabled'', ''service'', first(filterby(sku._plans, ''servicePlanId'', x.servicePlanId)).service, ''servicePlanId'', x.servicePlanId)')))"
+        - "assign(details=append(details, object('id', hash(licensee.id, lic.skuId), 'skuId', lic.skuId, 'skuPartNumber', sku.skuPartNumber, 'servicePlans', mapitems(sku.servicePlans, 'merge(x, object(''provisioningStatus'', iif(contains(lic.disabledPlans, x.servicePlanId), ''Disabled'', ''Success'')))'))))"
+    - "update(entity=licensee, set=object('assignedLicenses', assigned, 'assignedPlans', plans))"
+    - foreach: "query(concat('/users/', licensee.id, '/licenseDetails'))"
+      as: staleDetail
+      do: "delete(entity=staleDetail)"
+    - foreach: "details"
+      as: detail
+      do: "create(in=concat('/users/', licensee.id, '/licenseDetails'), value=detail)"
+
+  # Advanced queries on directory objects (Graph: aad-advanced-queries): `$search` and the `/$count` segment on a
+  # directory collection (users, groups and their directory relationships) need `ConsistencyLevel: eventual`;
+  # `endsWith` in `$filter` needs both advanced query parameters (`ConsistencyLevel: eventual` and `$count=true`).
+  directoryAdvancedQuery:
+    - let:
+        directoryList: "${matches(request.path, '/(users|groups|members|owners|memberOf|transitiveMemberOf|transitiveMembers|directReports)(/([$]|%24)count)?/?$')}"
+        eventual: "${tolower(coalesce(header('ConsistencyLevel'), '')) eq 'eventual'}"
+        counted: "${tolower(coalesce(params.count, '')) eq 'true'}"
+    - validate: "directoryList ne true or params.search eq null or eventual eq true"
+      status: 400
+      code: Request_UnsupportedQuery
+      message: "Request with $search query parameter only works through MSGraph with a special request header: 'ConsistencyLevel: eventual'"
+    - validate: "directoryList ne true or matches(coalesce(params.filter, ''), 'endswith\\s*[(]') eq false or (eventual eq true and counted eq true)"
+      status: 400
+      code: Request_UnsupportedQuery
+      message: "Operator 'endsWith' is not supported because the required parameters might be missing. Try adding $count=true query parameter and ConsistencyLevel:eventual header. Refer to https://aka.ms/graph-docs/advanced-queries for more information"
+    # Without the header, `?$count=true` is silently ignored (no @odata.count), while the /$count segment is a 400.
+    - if: "directoryList eq true and eventual ne true and counted eq true"
+      then: "ignoreQuery(count)"
+    - validate: "directoryList ne true or matches(request.path, '/([$]|%24)count/?$') eq false or eventual eq true"
+      status: 400
+      code: Request_BadRequest
+      message: "$count is not currently supported."
+
+  # The directory object an `@odata.id` reference names (…/users/{id}, …/directoryObjects/{id}, …/users('{id}')).
+  directoryReferenceId:
+    - "let(refId=last(split(replace(replace(coalesce(prop(body, '@odata.id'), ''), '''', '/'), ')', ''), '/')))"
+
+  # members/$ref and owners/$ref DELETE: the group is the one named in the request path.
+  refGroupFromPath:
+    - "let(refGroup=first(filter(query('/groups'), 'contains(request.path, x.id)')))"
+    - validate: "refGroup ne null"
+      status: 404
+      code: Request_ResourceNotFound
+      message: "The group does not exist."
+
+services:
+  graph:
+    hosts: [graph.microsoft.com, graph.microsoft.us, dod-graph.microsoft.us, microsoftgraph.chinacloudapi.cn]
+    versions: [v1.0, beta]
+    # Namespace-qualified bound operations (`/users/microsoft.graph.delta()`) address the same operation as the bare name.
+    namespaces: [microsoft.graph]
+    audiences: ["https://graph.microsoft.com", "00000003-0000-0000-c000-000000000000", "https://graph.microsoft.com/"]
+    # A URL segment Graph does not have is a 400 BadRequest there. The simulator gives the same answer for every segment
+    # its model does not have (the request stays marked as not simulated in the trace and the Dev Proxy log).
+    unknownSegment: { status: 400, code: BadRequest, message: "Resource not found for the segment '{segment}'." }
+    # Graph's 401 for a request without a token, and the challenge it sends with every 401.
+    missingToken:
+      code: InvalidAuthenticationToken
+      message: Access token is empty.
+      challenge: 'Bearer realm="", authorization_uri="https://login.microsoftonline.com/common/oauth2/authorize", client_id="00000003-0000-0000-c000-000000000000"'
+    resources:
+      me:
+        alias: /users/${caller.oid}
+        delegatedOnly: true
+
+      users:
+        collection: user
+        permissions: users
+        keys: [id, userPrincipalName]
+        orderBy: displayName
+        notFound: { code: Request_ResourceNotFound, message: "Resource '{key}' does not exist or one of its queried reference-property objects are not present." }
+        guard: "run(directoryAdvancedQuery)"
+        # GET /users/delta: change tracking with @odata.deltaLink rounds.
+        delta: true
+        children:
+          # GET /users/{id}/manager: the manager as a directoryObject (#microsoft.graph.user); 404 when none is set.
+          manager:
+            function:
+              # @odata.context: $metadata#directoryObjects (Graph's documented context for this navigation).
+              context: directoryObjects
+              steps: "validate(item._managerId ne null and get(concat('/users/', coalesce(item._managerId, '-'))) ne null, status=404, code='Request_ResourceNotFound', message='Resource ''manager'' does not exist or one of its queried reference-property objects are not present.') | return(merge(object('@odata.type', '#microsoft.graph.user'), omit(get(concat('/users/', item._managerId)))))"
+            children:
+              # PUT /users/{id}/manager/$ref { "@odata.id": ".../users/{managerId}" } → 204; DELETE .../manager/$ref → 204.
+              # An action node has one method, so `$ref` is a relative alias that picks the action for the request's
+              # method (the two actions below are its targets).
+              $ref:
+                alias: "${iif(request.method eq 'DELETE', 'removeReference', 'setReference')}"
+              setReference:
+                action:
+                  method: PUT
+                  access: write
+                  status: 204
+                  steps:
+                    - run: directoryReferenceId
+                    - validate: "get(concat('/users/', coalesce(refId, '-'))) ne null"
+                      status: 404
+                      code: Request_ResourceNotFound
+                      message: "${concat('Resource ''', coalesce(refId, ''), ''' does not exist or one of its queried reference-property objects are not present.')}"
+                    - validate: "refId ne item.id"
+                      status: 400
+                      code: Request_BadRequest
+                      message: "A user cannot be their own manager."
+                    - "update(entity=item, set=object('_managerId', get(concat('/users/', refId)).id))"
+              removeReference:
+                action:
+                  method: DELETE
+                  access: write
+                  status: 204
+                  steps:
+                    - validate: "item._managerId ne null"
+                      status: 404
+                      code: Request_ResourceNotFound
+                      message: "Resource 'manager' does not exist or one of its queried reference-property objects are not present."
+                    - "update(entity=item, set=object('_managerId', null))"
+          directReports:
+            function:
+              # @odata.context: $metadata#directoryObjects (Graph's documented context for this navigation).
+              context: directoryObjects
+              steps: "return(mapitems(filter(query('/users'), 'x._managerId eq item.id'), 'merge(object(''@odata.type'', ''#microsoft.graph.user''), omit(x))'))"
+          memberOf:
+            permissions: memberOf
+            function:
+              # @odata.context: $metadata#directoryObjects (Graph's documented context for this navigation).
+              context: directoryObjects
+              # Groups and the activated directory roles (#microsoft.graph.directoryRole) the user holds tenant-wide
+              # (packs/graph/rolemanagement.yaml).
+              steps:
+                - "let(roleHolder=item.id, roleTransitive=false) | run(heldDirectoryRoles)"
+                - "return(concat(mapitems(filter(query('/groups'), 'contains(x._members, item.id)'), 'merge(object(''@odata.type'', ''#microsoft.graph.group''), x)'), heldRoles))"
+            # OData casts (/memberOf/microsoft.graph.group, /memberOf/microsoft.graph.directoryRole).
+            children:
+              group:
+                function:
+                  context: groups
+                  steps: "return(mapitems(filter(query('/groups'), 'contains(x._members, item.id)'), 'merge(object(''@odata.type'', ''#microsoft.graph.group''), x)'))"
+              directoryRole:
+                function:
+                  context: directoryRoles
+                  steps:
+                    - "let(roleHolder=item.id, roleTransitive=false) | run(heldDirectoryRoles)"
+                    - "return(heldRoles)"
+          transitiveMemberOf:
+            permissions: memberOf
+            function:
+              # @odata.context: $metadata#directoryObjects (Graph's documented context for this navigation).
+              context: directoryObjects
+              # Directory roles count transitively through role-assignable groups.
+              steps:
+                - "let(roleHolder=item.id, roleTransitive=true) | run(heldDirectoryRoles)"
+                - "return(concat(mapitems(filter(query('/groups'), 'contains(x._members, item.id)'), 'merge(object(''@odata.type'', ''#microsoft.graph.group''), x)'), heldRoles))"
+            children:
+              group:
+                function:
+                  context: groups
+                  steps: "return(mapitems(filter(query('/groups'), 'contains(x._members, item.id)'), 'merge(object(''@odata.type'', ''#microsoft.graph.group''), x)'))"
+              directoryRole:
+                function:
+                  context: directoryRoles
+                  steps:
+                    - "let(roleHolder=item.id, roleTransitive=true) | run(heldDirectoryRoles)"
+                    - "return(heldRoles)"
+          checkMemberGroups:
+            permissions: groups
+            action:
+              status: 200
+              steps: "return(filter(body.groupIds, 'contains(get(concat(''/groups/'', x))._members, item.id)'))"
+          getMemberGroups:
+            permissions: groups
+            action:
+              status: 200
+              steps: "return(select(filter(query('/groups'), 'contains(x._members, item.id) and (body.securityEnabledOnly ne true or x.securityEnabled eq true)'), 'id'))"
+          photo:
+            singleton: profilePhoto
+            # No photo uploaded yet: GET photo and photo/$value are 404 ImageNotFound (Graph).
+            guard:
+              - validate: "request.method ne 'GET' or route.photo._content ne null"
+                status: 404
+                code: ImageNotFound
+                message: "The photo wasn't found."
+            children:
+              $value:
+                # base64 keeps the exact uploaded bytes (binary-safe), served decoded.
+                media: { property: _content, contentTypeProperty: _contentType, encoding: base64 }
+          # GET /users/{id}/licenseDetails: one entry per licence the user holds (written by assignLicense).
+          licenseDetails:
+            collection: licenseDetails
+            deny: [POST, PUT, PATCH, DELETE]
+          # POST /users/{id}/assignLicense {addLicenses: [{skuId, disabledPlans}], removeLicenses: [skuId]} → 200, the user.
+          assignLicense:
+            permissions: licenseAssignment
+            action:
+              access: write
+              status: 200
+              steps:
+                - "let(licensee=item, addLicenses=body.addLicenses, removeLicenses=body.removeLicenses) | run(assignLicenses)"
+                - "return(omit(get(concat('/users/', item.id))))"
+          changePassword:
+            action:
+              access: write
+              status: 204
+              steps:
+                - validate: "item._password eq null or item._password eq body.currentPassword"
+                  status: 400
+                  code: Request_BadRequest
+                  message: "The current password is incorrect."
+                - "update(entity=item, set=object('_password', body.newPassword), hooks=false)"
+
+      groups:
+        collection: group
+        permissions: groups
+        orderBy: displayName
+        notFound: { code: Request_ResourceNotFound, message: "Resource '{key}' does not exist or one of its queried reference-property objects are not present." }
+        guard: "run(directoryAdvancedQuery)"
+        delta: true
+        children:
+          # Membership is stored as hidden id lists on the group; members/owners are views of the users they name.
+          members:
+            view:
+              type: user
+              source: ../../users
+              where: "contains(coalesce(parent._members, array()), item.id)"
+            # Only the reference ($ref) can be added or removed; the users themselves are not writable here.
+            deny: [POST, PATCH, PUT, DELETE]
+            notFound: { code: Request_ResourceNotFound, message: "Resource '{key}' does not exist or one of its queried reference-property objects are not present." }
+            collectionChildren:
+              # POST /groups/{id}/members/$ref { "@odata.id": ".../directoryObjects/{id}" } → 204.
+              $ref:
+                action:
+                  access: write
+                  status: 204
+                  steps:
+                    - run: directoryReferenceId
+                    - validate: "get(concat('/users/', refId)) ne null"
+                      status: 404
+                      code: Request_ResourceNotFound
+                      message: "${concat('Resource ''', refId, ''' does not exist or one of its queried reference-property objects are not present.')}"
+                    - validate: "not(contains(coalesce(parent._members, array()), refId))"
+                      status: 400
+                      code: Request_BadRequest
+                      message: "One or more added object references already exist for the following modified properties: 'members'."
+                    - "update(entity=parent, set=object('_members', append(coalesce(parent._members, array()), refId)))"
+            children:
+              # DELETE /groups/{id}/members/{memberId}/$ref → 204.
+              $ref:
+                action:
+                  method: DELETE
+                  access: write
+                  status: 204
+                  steps:
+                    - run: refGroupFromPath
+                    - "update(entity=refGroup, set=object('_members', filter(coalesce(refGroup._members, array()), 'x ne item.id')))"
+          owners:
+            view:
+              type: user
+              source: ../../users
+              where: "contains(coalesce(parent._owners, array()), item.id)"
+            deny: [POST, PATCH, PUT, DELETE]
+            notFound: { code: Request_ResourceNotFound, message: "Resource '{key}' does not exist or one of its queried reference-property objects are not present." }
+            collectionChildren:
+              $ref:
+                action:
+                  access: write
+                  status: 204
+                  steps:
+                    - run: directoryReferenceId
+                    - validate: "get(concat('/users/', refId)) ne null"
+                      status: 404
+                      code: Request_ResourceNotFound
+                      message: "${concat('Resource ''', refId, ''' does not exist or one of its queried reference-property objects are not present.')}"
+                    - validate: "not(contains(coalesce(parent._owners, array()), refId))"
+                      status: 400
+                      code: Request_BadRequest
+                      message: "One or more added object references already exist for the following modified properties: 'owners'."
+                    - "update(entity=parent, set=object('_owners', append(coalesce(parent._owners, array()), refId)))"
+            children:
+              $ref:
+                action:
+                  method: DELETE
+                  access: write
+                  status: 204
+                  steps:
+                    - run: refGroupFromPath
+                    - "update(entity=refGroup, set=object('_owners', filter(coalesce(refGroup._owners, array()), 'x ne item.id')))"
+          drive:
+            singleton: drive
+            permissions: files
+            children:
+              items:
+                collection: driveItem
+                keys: [id, _wellKnown]
+                use: driveItemTree
+              root:
+                alias: items/root
+          calendar:
+            singleton: calendar
+            permissions: calendars
+            children:
+              events:
+                collection: event
+
+      directoryObjects:
+        collection: directoryReference
+        permissions: users
+        collectionChildren:
+          # POST /directoryObjects/getByIds { ids, types } → the objects, each with its @odata.type.
+          getByIds:
+            action:
+              status: 200
+              steps:
+                - "let(types=coalesce(body.types, array('user', 'group', 'servicePrincipal', 'application')))"
+                - "let(found=flatten(iif(contains(types, 'user'), mapitems(query('/users'), 'merge(object(''@odata.type'', ''#microsoft.graph.user''), x)'), array()), iif(contains(types, 'group'), mapitems(query('/groups'), 'merge(object(''@odata.type'', ''#microsoft.graph.group''), x)'), array()), iif(contains(types, 'servicePrincipal'), mapitems(query('/servicePrincipals'), 'merge(object(''@odata.type'', ''#microsoft.graph.servicePrincipal''), x)'), array()), iif(contains(types, 'application'), mapitems(query('/applications'), 'merge(object(''@odata.type'', ''#microsoft.graph.application''), x)'), array())))"
+                - "return(filter(found, 'contains(body.ids, x.id)'))"
+
+      organization:
+        collection: organization
+        permissions: organization
+        deny: [POST, DELETE]
+
+      # GET /subscribedSkus, /subscribedSkus/{id}: the subscriptions the tenant has bought (read-only).
+      subscribedSkus:
+        collection: subscribedSku
+        permissions: subscribedSkus
+        orderBy: skuPartNumber
+        deny: [POST, PUT, PATCH, DELETE]
+
+      domains:
+        collection: domain
+        permissions: domains
+        deny: [DELETE]

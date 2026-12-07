@@ -1,0 +1,18 @@
+<Project Sdk="Microsoft.NET.Sdk.Web">
+
+  <!--
+    Sample Teams bot: Microsoft 365 Agents SDK echo bot. Unmodified SDK behaviour against the simulated Teams
+    channel: inbound activities are JWT-validated against login.botframework.com metadata, replies go to the Bot
+    Connector with a client-credentials token from Entra - all of it answered by GraphSimulatorPlugin via Dev Proxy.
+  -->
+  <PropertyGroup>
+    <TargetFramework>net11.0</TargetFramework>
+    <RootNamespace>GraphSimulator.TeamsBot</RootNamespace>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.Agents.Hosting.AspNetCore" Version="1.9.205" />
+    <PackageReference Include="Microsoft.Agents.Authentication.Msal" Version="1.9.205" />
+  </ItemGroup>
+
+</Project>

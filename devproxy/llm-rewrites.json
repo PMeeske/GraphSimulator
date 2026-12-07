@@ -1,0 +1,13 @@
+{
+  "$schema": "https://raw.githubusercontent.com/dotnet/dev-proxy/main/schemas/v4.1.0/rewriteplugin.rewritesfile.schema.json",
+  "rewrites": [
+    {
+      "in": {
+        "url": "^https://api\\.openai\\.com/v1/(.*)$"
+      },
+      "out": {
+        "url": "http://localhost:11434/v1/$1"
+      }
+    }
+  ]
+}

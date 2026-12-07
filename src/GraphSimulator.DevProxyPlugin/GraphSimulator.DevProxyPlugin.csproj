@@ -1,0 +1,42 @@
+﻿<Project Sdk="Microsoft.NET.Sdk">
+
+  <!--
+    Dev Proxy adapter. Dev Proxy v4.1.0+ runs on .NET 11 and loads this assembly into its own
+    AssemblyLoadContext. Dev Proxy cannot load a plugin built for a newer runtime than itself,
+    so net11.0 requires Dev Proxy >= 4.1.0 (currently v4.1.0-beta.2).
+  -->
+  <PropertyGroup>
+    <TargetFramework>net11.0</TargetFramework>
+    <RootNamespace>GraphSimulator.DevProxyPlugin</RootNamespace>
+    <!-- Copies the plugin's own dependency closure next to the DLL for AssemblyDependencyResolver. -->
+    <EnableDynamicLoading>true</EnableDynamicLoading>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\GraphSimulator.Core\GraphSimulator.Core.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <!--
+      Dev Proxy already hosts DevProxy.Abstractions and its Microsoft.Extensions.* closure.
+      Shipping a second copy would load duplicate types into the plugin context, so compile
+      against the package but keep its runtime assets (and their transitive closure) out of bin/.
+    -->
+    <PackageReference Include="DevProxy.Abstractions" Version="4.1.0-beta.2">
+      <Private>false</Private>
+      <ExcludeAssets>runtime</ExcludeAssets>
+    </PackageReference>
+  </ItemGroup>
+
+  <!--
+    ExcludeAssets does not flow to transitive packages: DevProxy.Abstractions' SQLite native libraries would
+    still be copied (30 RIDs). Dev Proxy ships its own, and the simulator has no native dependencies.
+  -->
+  <Target Name="ExcludeHostProvidedNativeAssets" AfterTargets="ResolvePackageAssets">
+    <ItemGroup>
+      <NativeCopyLocalItems Remove="@(NativeCopyLocalItems)" />
+      <RuntimeTargetsCopyLocalItems Remove="@(RuntimeTargetsCopyLocalItems)" />
+    </ItemGroup>
+  </Target>
+
+</Project>

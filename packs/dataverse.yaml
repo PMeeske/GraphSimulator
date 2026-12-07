@@ -1,0 +1,1314 @@
+# Dataverse Web API v9.2 (https://{org}.crm[N].dynamics.com/api/data/v9.2): the tables Copilot Studio keeps its agents in
+# (bots, botcomponents, connectors, connectionreferences, solutions, publishers, importjobs), the unbound action
+# ImportSolution (unpacks the solution zip into rows and publishes the imported agents), the bound action
+# bots({id})/Microsoft.Dynamics.CRM.PvaPublish, the functions RetrieveDependenciesForDelete, WhoAmI and
+# systemusers({id})/Microsoft.Dynamics.CRM.RetrieveUserPrivileges.
+# One store per organization host (partitionByHost). An organization exists while its environment exists in BAP
+# (packs/powerplatform.yaml: properties.linkedEnvironmentMetadata.instanceUrl). Every org URL is its own token
+# audience (the Dynamics CRM service principal has wildcard names), and a token for one org is refused by another.
+# Errors use the Dataverse envelope {"error":{"code":"0x...","message":...}} with the documented codes
+# (learn.microsoft.com/power-apps/developer/data-platform/reference/web-service-error-codes).
+
+settings:
+  dataverse:
+    # Every user of the tenant is a Basic User and an Environment Maker in the default environment's organization, and
+    # an Environment Maker may build there (agents, flows, connection references, solutions): the end-user quick install
+    # creates its own agent in the default environment. false models a default environment whose makers only read
+    # (writes answer 403 0x80040220, missing prv… privilege).
+    defaultEnvironmentUsersCanCustomize: true
+    # Solution component type codes (solutioncomponentdefinitions) used by RetrieveDependenciesForDelete.
+    componentTypes: { bot: 10231, botcomponent: 10232, connector: 372, connectionreference: 10132, workflow: 29 }
+
+types:
+  dvBot:
+    open: true
+    key: botid
+    updateResponse: noContent
+    properties:
+      '@odata.etag': { type: string, computed: "concat('W/\"', tostring(coalesce(item.versionnumber, 1)), '\"')" }
+      botid: string readOnly
+      name: string
+      schemaname: string
+      configuration: string
+      synchronizationstatus: string readOnly
+      publishedon: string readOnly
+      createdon: string readOnly
+      modifiedon: string readOnly
+      versionnumber: number readOnly
+      # Lookups of the row's audit/ownership columns (`_x_value` holds the systemuser id) and their navigations
+      # ($expand=modifiedby($select=fullname,...), owninguser(...); a client's governance check).
+      _createdby_value: { type: string, readOnly: true, computed: "iif(item._createdby_value eq null, null, tostring(item._createdby_value))" }
+      _modifiedby_value: { type: string, readOnly: true, computed: "iif(item._modifiedby_value eq null, null, tostring(item._modifiedby_value))" }
+      _modifiedonbehalfby_value: { type: string, readOnly: true, computed: "null" }
+      _ownerid_value: { type: string, readOnly: true, computed: "iif(item._ownerid_value eq null, null, tostring(item._ownerid_value))" }
+      _owninguser_value: { type: string, readOnly: true, computed: "iif(item._ownerid_value eq null, null, tostring(item._ownerid_value))" }
+      _owningbusinessunit_value: { type: string, readOnly: true, computed: "iif(item._owningbusinessunit_value eq null, null, tostring(item._owningbusinessunit_value))" }
+      # BooleanManagedProperty (learn.microsoft.com/power-apps/developer/data-platform/webapi/reference/booleanmanagedproperty).
+      iscustomizable: { type: object, readOnly: true, computed: "object('Value', coalesce(item._iscustomizable, true), 'CanBeChanged', true, 'ManagedPropertyLogicalName', 'iscustomizableanddeletable')" }
+    navigation:
+      createdby: "first(mapitems(filter(query('/systemusers'), 'x.systemuserid eq item._createdby_value'), 'omit(r)', 'r'))"
+      modifiedby: "first(mapitems(filter(query('/systemusers'), 'x.systemuserid eq item._modifiedby_value'), 'omit(r)', 'r'))"
+      modifiedonbehalfby: "null"
+      owninguser: "first(mapitems(filter(query('/systemusers'), 'x.systemuserid eq item._ownerid_value'), 'omit(r)', 'r'))"
+      ownerid: "first(mapitems(filter(query('/systemusers'), 'x.systemuserid eq item._ownerid_value'), 'omit(r)', 'r'))"
+    defaults:
+      statecode: 0
+      statuscode: 1
+      language: 1033
+      versionnumber: 1
+      createdon: "${now()}"
+      modifiedon: "${now()}"
+
+  dvBotComponent:
+    open: true
+    key: botcomponentid
+    updateResponse: noContent
+    properties:
+      '@odata.etag': { type: string, computed: "concat('W/\"', tostring(coalesce(item.versionnumber, 1)), '\"')" }
+      botcomponentid: string readOnly
+      name: string
+      schemaname: string
+      componenttype: number
+      data: string
+      _parentbotid_value: { type: string, readOnly: true, computed: "iif(item._parentbotid_value eq null, null, tostring(item._parentbotid_value))" }
+      createdon: string readOnly
+      modifiedon: string readOnly
+      versionnumber: number readOnly
+      # Lookups of the row's audit/ownership columns (`_x_value` holds the systemuser id) and their navigations
+      # ($expand=modifiedby($select=fullname,...), owninguser(...); a client's governance check).
+      _createdby_value: { type: string, readOnly: true, computed: "iif(item._createdby_value eq null, null, tostring(item._createdby_value))" }
+      _modifiedby_value: { type: string, readOnly: true, computed: "iif(item._modifiedby_value eq null, null, tostring(item._modifiedby_value))" }
+      _modifiedonbehalfby_value: { type: string, readOnly: true, computed: "null" }
+      _ownerid_value: { type: string, readOnly: true, computed: "iif(item._ownerid_value eq null, null, tostring(item._ownerid_value))" }
+      _owninguser_value: { type: string, readOnly: true, computed: "iif(item._ownerid_value eq null, null, tostring(item._ownerid_value))" }
+      _owningbusinessunit_value: { type: string, readOnly: true, computed: "iif(item._owningbusinessunit_value eq null, null, tostring(item._owningbusinessunit_value))" }
+      # BooleanManagedProperty (learn.microsoft.com/power-apps/developer/data-platform/webapi/reference/booleanmanagedproperty).
+      iscustomizable: { type: object, readOnly: true, computed: "object('Value', coalesce(item._iscustomizable, true), 'CanBeChanged', true, 'ManagedPropertyLogicalName', 'iscustomizableanddeletable')" }
+    navigation:
+      createdby: "first(mapitems(filter(query('/systemusers'), 'x.systemuserid eq item._createdby_value'), 'omit(r)', 'r'))"
+      modifiedby: "first(mapitems(filter(query('/systemusers'), 'x.systemuserid eq item._modifiedby_value'), 'omit(r)', 'r'))"
+      modifiedonbehalfby: "null"
+      owninguser: "first(mapitems(filter(query('/systemusers'), 'x.systemuserid eq item._ownerid_value'), 'omit(r)', 'r'))"
+      ownerid: "first(mapitems(filter(query('/systemusers'), 'x.systemuserid eq item._ownerid_value'), 'omit(r)', 'r'))"
+    defaults:
+      statecode: 0
+      statuscode: 1
+      versionnumber: 1
+      createdon: "${now()}"
+      modifiedon: "${now()}"
+
+  dvConnector:
+    open: true
+    key: connectorid
+    updateResponse: noContent
+    properties:
+      '@odata.etag': { type: string, computed: "concat('W/\"', tostring(coalesce(item.versionnumber, 1)), '\"')" }
+      connectorid: string readOnly
+      name: string
+      displayname: string
+      connectorinternalid: string readOnly
+      openapidefinition: string
+      connectionparameters: string
+      createdon: string readOnly
+      modifiedon: string readOnly
+      versionnumber: number readOnly
+      # Lookups of the row's audit/ownership columns (`_x_value` holds the systemuser id) and their navigations
+      # ($expand=modifiedby($select=fullname,...), owninguser(...); a client's governance check).
+      _createdby_value: { type: string, readOnly: true, computed: "iif(item._createdby_value eq null, null, tostring(item._createdby_value))" }
+      _modifiedby_value: { type: string, readOnly: true, computed: "iif(item._modifiedby_value eq null, null, tostring(item._modifiedby_value))" }
+      _modifiedonbehalfby_value: { type: string, readOnly: true, computed: "null" }
+      _ownerid_value: { type: string, readOnly: true, computed: "iif(item._ownerid_value eq null, null, tostring(item._ownerid_value))" }
+      _owninguser_value: { type: string, readOnly: true, computed: "iif(item._ownerid_value eq null, null, tostring(item._ownerid_value))" }
+      _owningbusinessunit_value: { type: string, readOnly: true, computed: "iif(item._owningbusinessunit_value eq null, null, tostring(item._owningbusinessunit_value))" }
+      # BooleanManagedProperty (learn.microsoft.com/power-apps/developer/data-platform/webapi/reference/booleanmanagedproperty).
+      iscustomizable: { type: object, readOnly: true, computed: "object('Value', coalesce(item._iscustomizable, true), 'CanBeChanged', true, 'ManagedPropertyLogicalName', 'iscustomizableanddeletable')" }
+    navigation:
+      createdby: "first(mapitems(filter(query('/systemusers'), 'x.systemuserid eq item._createdby_value'), 'omit(r)', 'r'))"
+      modifiedby: "first(mapitems(filter(query('/systemusers'), 'x.systemuserid eq item._modifiedby_value'), 'omit(r)', 'r'))"
+      modifiedonbehalfby: "null"
+      owninguser: "first(mapitems(filter(query('/systemusers'), 'x.systemuserid eq item._ownerid_value'), 'omit(r)', 'r'))"
+      ownerid: "first(mapitems(filter(query('/systemusers'), 'x.systemuserid eq item._ownerid_value'), 'omit(r)', 'r'))"
+    defaults:
+      statecode: 0
+      statuscode: 1
+      connectortype: 1
+      versionnumber: 1
+      createdon: "${now()}"
+      modifiedon: "${now()}"
+
+  dvConnectionReference:
+    open: true
+    key: connectionreferenceid
+    updateResponse: noContent
+    properties:
+      '@odata.etag': { type: string, computed: "concat('W/\"', tostring(coalesce(item.versionnumber, 1)), '\"')" }
+      connectionreferenceid: string readOnly
+      connectionreferencelogicalname: string
+      connectionreferencedisplayname: string
+      connectorid: string
+      connectionid: string
+      _customconnectorid_value: { type: string, readOnly: true, computed: "iif(item._customconnectorid_value eq null, null, tostring(item._customconnectorid_value))" }
+      createdon: string readOnly
+      modifiedon: string readOnly
+      versionnumber: number readOnly
+      # Lookups of the row's audit/ownership columns (`_x_value` holds the systemuser id) and their navigations
+      # ($expand=modifiedby($select=fullname,...), owninguser(...); a client's governance check).
+      _createdby_value: { type: string, readOnly: true, computed: "iif(item._createdby_value eq null, null, tostring(item._createdby_value))" }
+      _modifiedby_value: { type: string, readOnly: true, computed: "iif(item._modifiedby_value eq null, null, tostring(item._modifiedby_value))" }
+      _modifiedonbehalfby_value: { type: string, readOnly: true, computed: "null" }
+      _ownerid_value: { type: string, readOnly: true, computed: "iif(item._ownerid_value eq null, null, tostring(item._ownerid_value))" }
+      _owninguser_value: { type: string, readOnly: true, computed: "iif(item._ownerid_value eq null, null, tostring(item._ownerid_value))" }
+      _owningbusinessunit_value: { type: string, readOnly: true, computed: "iif(item._owningbusinessunit_value eq null, null, tostring(item._owningbusinessunit_value))" }
+      # BooleanManagedProperty (learn.microsoft.com/power-apps/developer/data-platform/webapi/reference/booleanmanagedproperty).
+      iscustomizable: { type: object, readOnly: true, computed: "object('Value', coalesce(item._iscustomizable, true), 'CanBeChanged', true, 'ManagedPropertyLogicalName', 'iscustomizableanddeletable')" }
+    navigation:
+      createdby: "first(mapitems(filter(query('/systemusers'), 'x.systemuserid eq item._createdby_value'), 'omit(r)', 'r'))"
+      modifiedby: "first(mapitems(filter(query('/systemusers'), 'x.systemuserid eq item._modifiedby_value'), 'omit(r)', 'r'))"
+      modifiedonbehalfby: "null"
+      owninguser: "first(mapitems(filter(query('/systemusers'), 'x.systemuserid eq item._ownerid_value'), 'omit(r)', 'r'))"
+      ownerid: "first(mapitems(filter(query('/systemusers'), 'x.systemuserid eq item._ownerid_value'), 'omit(r)', 'r'))"
+    defaults:
+      statecode: 0
+      statuscode: 1
+      promptingbehavior: 0
+      versionnumber: 1
+      createdon: "${now()}"
+      modifiedon: "${now()}"
+
+  dvSolution:
+    open: true
+    key: solutionid
+    updateResponse: noContent
+    properties:
+      '@odata.etag': { type: string, computed: "concat('W/\"', tostring(coalesce(item.versionnumber, 1)), '\"')" }
+      solutionid: string readOnly
+      uniquename: string
+      friendlyname: string
+      version: string
+      ismanaged: boolean
+      _publisherid_value: { type: string, readOnly: true, computed: "iif(item._publisherid_value eq null, null, tostring(item._publisherid_value))" }
+      installedon: string readOnly
+      modifiedon: string readOnly
+      versionnumber: number readOnly
+      # Lookups of the row's audit/ownership columns (`_x_value` holds the systemuser id) and their navigations
+      # ($expand=modifiedby($select=fullname,...), owninguser(...); a client's governance check).
+      _createdby_value: { type: string, readOnly: true, computed: "iif(item._createdby_value eq null, null, tostring(item._createdby_value))" }
+      _modifiedby_value: { type: string, readOnly: true, computed: "iif(item._modifiedby_value eq null, null, tostring(item._modifiedby_value))" }
+      _modifiedonbehalfby_value: { type: string, readOnly: true, computed: "null" }
+    navigation:
+      createdby: "first(mapitems(filter(query('/systemusers'), 'x.systemuserid eq item._createdby_value'), 'omit(r)', 'r'))"
+      modifiedby: "first(mapitems(filter(query('/systemusers'), 'x.systemuserid eq item._modifiedby_value'), 'omit(r)', 'r'))"
+      modifiedonbehalfby: "null"
+    defaults:
+      ismanaged: false
+      versionnumber: 1
+      installedon: "${now()}"
+      createdon: "${now()}"
+      modifiedon: "${now()}"
+
+  dvPublisher:
+    open: true
+    key: publisherid
+    updateResponse: noContent
+    properties:
+      '@odata.etag': { type: string, computed: "concat('W/\"', tostring(coalesce(item.versionnumber, 1)), '\"')" }
+      publisherid: string readOnly
+      uniquename: string
+      friendlyname: string
+      customizationprefix: string
+      versionnumber: number readOnly
+    defaults:
+      versionnumber: 1
+      createdon: "${now()}"
+      modifiedon: "${now()}"
+
+  dvImportJob:
+    open: true
+    key: importjobid
+
+  # systemuser: registered on a user's first request to the organization (programs dvEnsureOrg / dvEnsureUser).
+  # `_roleIds` / `_teamIds` hold the N:N memberships systemuserroles_association / teammembership_association.
+  dvSystemUser:
+    open: true
+    key: systemuserid
+    properties:
+      _businessunitid_value: { type: string, readOnly: true, computed: "iif(item._businessunitid_value eq null, null, tostring(item._businessunitid_value))" }
+    navigation:
+      systemuserroles_association: "mapitems(filter(query('/roles'), 'contains(coalesce(item._roleIds, array()), x.roleid)'), 'omit(r)', 'r')"
+      teammembership_association: "mapitems(filter(query('/teams'), 'x.isdefault eq true or contains(coalesce(item._teamIds, array()), x.teamid)'), 'omit(r)', 'r')"
+
+  # role (security role); _roletemplateid_value is the role template (constant across environments).
+  dvRole:
+    open: true
+    key: roleid
+    properties:
+      _roletemplateid_value: { type: string, readOnly: true, computed: "iif(item._roletemplateid_value eq null, null, tostring(item._roletemplateid_value))" }
+      _businessunitid_value: { type: string, readOnly: true, computed: "iif(item._businessunitid_value eq null, null, tostring(item._businessunitid_value))" }
+    navigation:
+      systemuserroles_association: "mapitems(filter(query('/systemusers'), 'contains(coalesce(x._roleIds, array()), item.roleid)'), 'omit(r)', 'r')"
+
+  # team: the business unit's default team holds every user of the organization.
+  dvTeam:
+    open: true
+    key: teamid
+    properties:
+      _businessunitid_value: { type: string, readOnly: true, computed: "iif(item._businessunitid_value eq null, null, tostring(item._businessunitid_value))" }
+    navigation:
+      teammembership_association: "mapitems(filter(query('/systemusers'), 'item.isdefault eq true or contains(coalesce(x._teamIds, array()), item.teamid)'), 'omit(r)', 'r')"
+
+  # workflow (process): Power Automate cloud flows are category 5 (modern flow) with the definition in clientdata.
+  # statecode 0 Draft / statuscode 1; statecode 1 Activated / statuscode 2.
+  dvWorkflow:
+    open: true
+    key: workflowid
+    updateResponse: noContent
+    properties:
+      '@odata.etag': { type: string, computed: "concat('W/\"', tostring(coalesce(item.versionnumber, 1)), '\"')" }
+      workflowid: string readOnly
+      name: string
+      category: number
+      type: number
+      statecode: number
+      statuscode: number
+      clientdata: string
+      createdon: string readOnly
+      modifiedon: string readOnly
+      versionnumber: number readOnly
+      # Lookups of the row's audit/ownership columns (`_x_value` holds the systemuser id) and their navigations
+      # ($expand=modifiedby($select=fullname,...), owninguser(...); a client's governance check).
+      _createdby_value: { type: string, readOnly: true, computed: "iif(item._createdby_value eq null, null, tostring(item._createdby_value))" }
+      _modifiedby_value: { type: string, readOnly: true, computed: "iif(item._modifiedby_value eq null, null, tostring(item._modifiedby_value))" }
+      _modifiedonbehalfby_value: { type: string, readOnly: true, computed: "null" }
+      _ownerid_value: { type: string, readOnly: true, computed: "iif(item._ownerid_value eq null, null, tostring(item._ownerid_value))" }
+      _owninguser_value: { type: string, readOnly: true, computed: "iif(item._ownerid_value eq null, null, tostring(item._ownerid_value))" }
+      _owningbusinessunit_value: { type: string, readOnly: true, computed: "iif(item._owningbusinessunit_value eq null, null, tostring(item._owningbusinessunit_value))" }
+      # BooleanManagedProperty (learn.microsoft.com/power-apps/developer/data-platform/webapi/reference/booleanmanagedproperty).
+      iscustomizable: { type: object, readOnly: true, computed: "object('Value', coalesce(item._iscustomizable, true), 'CanBeChanged', true, 'ManagedPropertyLogicalName', 'iscustomizableanddeletable')" }
+    defaults:
+      category: 5
+      type: 1
+      statecode: 0
+      statuscode: 1
+      primaryentity: none
+      versionnumber: 1
+      createdon: "${now()}"
+      modifiedon: "${now()}"
+    navigation:
+      createdby: "first(mapitems(filter(query('/systemusers'), 'x.systemuserid eq item._createdby_value'), 'omit(r)', 'r'))"
+      modifiedby: "first(mapitems(filter(query('/systemusers'), 'x.systemuserid eq item._modifiedby_value'), 'omit(r)', 'r'))"
+      modifiedonbehalfby: "null"
+      owninguser: "first(mapitems(filter(query('/systemusers'), 'x.systemuserid eq item._ownerid_value'), 'omit(r)', 'r'))"
+      ownerid: "first(mapitems(filter(query('/systemusers'), 'x.systemuserid eq item._ownerid_value'), 'omit(r)', 'r'))"
+
+  # environmentvariabledefinition / environmentvariablevalue (solution environment variables).
+  dvEnvVarDefinition:
+    open: true
+    key: environmentvariabledefinitionid
+    updateResponse: noContent
+    navigation:
+      environmentvariabledefinition_environmentvariablevalue: "mapitems(filter(query('/environmentvariablevalues'), 'x._environmentvariabledefinitionid_value eq item.environmentvariabledefinitionid'), 'omit(r)', 'r')"
+    defaults:
+      type: 100000000
+      createdon: "${now()}"
+      modifiedon: "${now()}"
+
+  dvEnvVarValue:
+    open: true
+    key: environmentvariablevalueid
+    updateResponse: noContent
+    properties:
+      _environmentvariabledefinitionid_value: { type: string, readOnly: true, computed: "iif(item._environmentvariabledefinitionid_value eq null, null, tostring(item._environmentvariabledefinitionid_value))" }
+
+  # solutioncomponent: the components AddSolutionComponent put into a solution.
+  dvSolutionComponent:
+    open: true
+    key: solutioncomponentid
+    properties:
+      _solutionid_value: { type: string, readOnly: true, computed: "iif(item._solutionid_value eq null, null, tostring(item._solutionid_value))" }
+
+programs:
+  # Organization, token and membership checks for every Dataverse request. Sets orgHost, env, systemUserId, isAdmin,
+  # canCustomize. `privilegeEntity` (e.g. 'bot') names the table for privilege errors.
+  dvAuthorize:
+    - "let(orgHost=tolower(first(split(replace(request.url, 'https://', ''), '/'))))"
+    - "let(env=first(filterby(query('bap:/providers/Microsoft.BusinessAppPlatform/scopes/admin/environments'), '_orgHost', orgHost)))"
+    - validate: "env ne null"
+      status: 404
+      code: "0x80040217"
+      message: "${concat('The organization ''', orgHost, ''' does not exist.')}"
+    # No token: 401 with the challenge clients use to discover the authority and resource.
+    - if: "header('Authorization') eq null and caller.isSystem eq true and caller.name eq null and caller.upn eq null"
+      then:
+        - respond:
+            status: 401
+            headers:
+              WWW-Authenticate: "${concat('Bearer authorization_uri=https://login.microsoftonline.com/common/oauth2/authorize, resource_id=https://', orgHost, '/')}"
+    # Each organization is its own audience: a token issued for another org URL is refused.
+    - if: "header('Authorization') ne null and startswith(header('Authorization'), 'Bearer ')"
+      then:
+        - "let(tokenPart=at(split(last(split(header('Authorization'), ' ')), '.'), 1))"
+        - "let(b64=replace(replace(coalesce(tokenPart, ''), '-', '+'), '_', '/'))"
+        - "let(claims=iif(length(b64) gt 0, parsejson(base64decode(concat(b64, substring('===', 0, (4 sub length(b64) mod 4) mod 4)))), null))"
+        - "let(aud=tolower(tostring(coalesce(claims.aud, ''))))"
+        - if: "aud ne concat('https://', orgHost) and aud ne concat('https://', orgHost, '/')"
+          then:
+            - respond:
+                status: 401
+                headers:
+                  WWW-Authenticate: "${concat('Bearer error=invalid_token, error_description=\"Error during token validation!\", authorization_uri=https://login.microsoftonline.com/common/oauth2/authorize, resource_id=https://', orgHost, '/')}"
+    - run: ppAdmin
+    - "let(isOwner=env._ownerId ne null and env._ownerId eq caller.oid, isDefaultEnv=env.properties.isDefault eq true)"
+    - "let(systemUserId=guid('systemuser', orgHost, coalesce(caller.oid, 'system')))"
+    # Application users are not modelled: an app-only token is not a member of any organization.
+    - validate: "caller.isAppOnly ne true and (isAdmin or isOwner or isDefaultEnv)"
+      status: 403
+      code: "0x80072560"
+      message: "The user is not a member of the organization."
+    - "let(canCustomize=isAdmin or isOwner or (isDefaultEnv and settings.dataverse.defaultEnvironmentUsersCanCustomize eq true))"
+    # The organization's standard rows and the caller's systemuser exist from the first request on.
+    - run: dvEnsureOrg
+    - if: "caller.oid ne null"
+      then: "let(uid=caller.oid, userAdmin=isAdmin or isOwner, userCanCustomize=canCustomize) | run(dvEnsureUser)"
+    - "let(isWrite=request.method ne 'GET')"
+    - if: "isWrite and not(canCustomize)"
+      then:
+        - "let(verb=iif(request.method eq 'DELETE', 'Delete', iif(request.method eq 'POST' and endswith(tolower(request.path), concat('/', coalesce(privilegeSet, ''))), 'Create', 'Write')))"
+        - "let(privilege=concat('prv', verb, coalesce(privilegeEntity, 'bot')))"
+        - fail:
+            status: 403
+            code: "0x80040220"
+            message: "${concat('Principal user (Id=', systemUserId, ', type=8, roleCount=1, privilegeCount=12, accessMode=0), is missing ', privilege, ' privilege (Id=', guid('privilege', privilege), ') for entity ''', coalesce(privilegeEntity, 'bot'), '''. context.Caller=', systemUserId, '. Consider adding missing privilege to one of the principal (user/team) roles for the request to succeed.')}"
+
+  # Makes a component a member of a solution (in: solution, memberId, memberType): one solutioncomponent row per
+  # component and solution. An import registers what it brought, AddSolutionComponent what the caller names.
+  dvSolutionMember:
+    - if: "memberId ne null and first(filter(query('/solutioncomponents'), 'x.objectid eq memberId and x._solutionid_value eq solution.solutionid')) eq null"
+      then: "create(in='/solutioncomponents', value=object('solutioncomponentid', guid('solutioncomponent', solution.solutionid, memberId), 'objectid', memberId, 'componenttype', memberType, 'rootcomponentbehavior', 0, 'ismetadata', false, '_solutionid_value', solution.solutionid, 'createdon', now(), 'modifiedon', now()))"
+
+  # The organization's standard rows, created once (in: orgHost, env): the root business unit's default team, the
+  # predefined security roles with their role template ids (learn.microsoft.com/power-apps/developer/data-platform/
+  # security-roles; Environment Maker has no template) and the environment's owner as a System Administrator.
+  dvEnsureOrg:
+    - if: "get(concat('/roles/', guid('role', orgHost, 'System Administrator'))) eq null"
+      then:
+        - "let(businessUnitId=guid('businessunit', orgHost), buName=first(split(orgHost, '.')))"
+        - foreach: >-
+            array(object('name', 'System Administrator', 'template', '627090ff-40a3-4053-8790-584edc5be201'),
+                  object('name', 'System Customizer', 'template', '119f245c-3cc8-4b62-b31c-d1a046ced15d'),
+                  object('name', 'Basic User', 'template', '236750cd-45ae-4939-ab12-b24b920ced93'),
+                  object('name', 'Environment Maker', 'template', null))
+          as: r
+          do: "create(in='/roles', value=object('roleid', guid('role', orgHost, r.name), 'name', r.name, '_roletemplateid_value', r.template, '_businessunitid_value', businessUnitId, 'ismanaged', true, 'componentstate', 0, 'createdon', now(), 'modifiedon', now()))"
+        - "create(in='/teams', value=object('teamid', guid('team', orgHost), 'name', buName, 'teamtype', 0, 'isdefault', true, '_businessunitid_value', businessUnitId, 'description', 'Default team for the parent business unit. The name and membership for default team are inherited from their parent business unit.', 'createdon', now(), 'modifiedon', now()))"
+        - if: "env._ownerId ne null"
+          then: "let(uid=env._ownerId, userAdmin=true, userCanCustomize=true) | run(dvEnsureUser)"
+
+  # Registers Entra user `uid` as a systemuser of the organization (in: orgHost, uid, userAdmin, userCanCustomize):
+  # System Administrator for administrators and the environment's owner; Basic User + Environment Maker otherwise
+  # (every user is an Environment Maker in the default environment). Whether a maker may write is _canCustomize.
+  dvEnsureUser:
+    - "let(newUserId=guid('systemuser', orgHost, uid))"
+    - if: "get(concat('/systemusers/', newUserId)) eq null"
+      then:
+        - "let(gu=get(concat('graph:/users/', uid)))"
+        - "let(sameAsCaller=uid eq caller.oid)"
+        - >-
+          let(userRoleIds=iif(userAdmin, array(guid('role', orgHost, 'System Administrator')),
+            array(guid('role', orgHost, 'Basic User'), guid('role', orgHost, 'Environment Maker'))))
+        - >-
+          create(in='/systemusers', value=object('systemuserid', newUserId, 'azureactivedirectoryobjectid', uid,
+            'domainname', coalesce(gu.userPrincipalName, iif(sameAsCaller, caller.upn, null)),
+            'internalemailaddress', coalesce(gu.mail, gu.userPrincipalName, iif(sameAsCaller, caller.upn, null)),
+            'fullname', coalesce(gu.displayName, iif(sameAsCaller, caller.name, null)), 'firstname', gu.givenName, 'lastname', gu.surname,
+            'isdisabled', false, 'accessmode', 0, 'applicationid', null, '_businessunitid_value', guid('businessunit', orgHost),
+            'createdon', now(), 'modifiedon', now(), '_roleIds', userRoleIds, '_teamIds', array(), '_canCustomize', userCanCustomize))
+
+  # Audit and ownership columns of a row (hooks have a fresh scope, so the organization comes from the URL).
+  dvStampCreate:
+    - "let(stampHost=tolower(first(split(replace(request.url, 'https://', ''), '/'))))"
+    - "let(stampUser=guid('systemuser', stampHost, coalesce(caller.oid, 'system')))"
+    - "set(_createdby_value=stampUser, _modifiedby_value=stampUser, _owningbusinessunit_value=guid('businessunit', stampHost))"
+    - "set(_ownerid_value=stampUser, when=item._ownerid_value eq null)"
+  dvStampUpdate:
+    - "let(stampHost=tolower(first(split(replace(request.url, 'https://', ''), '/'))))"
+    - "set(_modifiedby_value=guid('systemuser', stampHost, coalesce(caller.oid, 'system')))"
+
+  # A function's record parameter passed as a parameter alias, e.g. RetrieveSharedPrincipalsAndAccess(Target=@t)
+  # ?@t={'@odata.id':'bots(<id>)'} (single or double quotes, relative or absolute @odata.id). Sets targetSet,
+  # targetId and target (the row); 404 when the row does not exist.
+  dvRecordParameter:
+    - "let(rawTarget=iif(startswith(coalesce(params.Target, ''), '@'), prop(params, coalesce(params.Target, '@')), params.Target))"
+    - "let(normTarget=replace(replace(coalesce(rawTarget, ''), '\"', ''''), ' ', ''))"
+    - "let(odataId=first(split(coalesce(at(split(concat('#', normTarget), '@odata.id'':'''), 1), ''), '''')))"
+    - "let(targetSegment=last(split(concat('/', odataId), '/')))"
+    - "let(targetSet=first(split(targetSegment, '(')), targetId=tolower(replace(replace(first(split(coalesce(at(split(concat('#', targetSegment), '('), 1), ''), ')')), '{', ''), '}', '')))"
+    - validate: "targetSet ne null and targetSet ne '' and targetId ne ''"
+      status: 400
+      code: "0x80040203"
+      message: "Invalid argument. The Target parameter needs an entity reference such as {\"@odata.id\":\"bots(<id>)\"}."
+    - "let(target=get(concat('/', targetSet, '/', targetId)))"
+    - validate: "target ne null"
+      status: 404
+      code: "0x80040217"
+      message: "${concat('Entity ''', iif(endswith(targetSet, 's'), substring(targetSet, 0, length(targetSet) sub 1), targetSet), ''' With Id = ', targetId, ' Does Not Exist')}"
+
+  # Client POST to an entity set: 204 + OData-EntityId (201 + the row with Prefer: return=representation), as Dataverse.
+  # Internal creates (ImportSolution) are not affected.
+  dvCreated:
+    - if: "request.method eq 'POST' and endswith(tolower(request.path), concat('/', entitySet)) and not(contains(coalesce(header('Prefer'), ''), 'return=representation'))"
+      then:
+        - respond:
+            status: 204
+            headers:
+              OData-EntityId: "${concat(request.serviceRoot, '/', entitySet, '(', entityKey, ')')}"
+
+  dvTouched:
+    - "set(modifiedon=now(), versionnumber=coalesce(item.versionnumber, 1) add 1)"
+
+  # Publishes `bot`: the PVA publish bookkeeping Copilot Studio keeps on the bot row (synchronizationstatus is a JSON
+  # string; lastFinishedPublishOperation.operationEnd has millisecond precision).
+  dvPublishBot:
+    - "let(started=now('ms'))"
+    - >-
+      let(syncStatus=tojson(object(
+        'currentSynchronizationState', object('state', 'Synchronized', 'provisioningStatus', 'Provisioned', 'lastUpdateTimeUtc', started,
+          'botRegistration', object('applicationId', guid('pva-bot-app', bot.botid), 'appRegistrationTenantId', tenant.id)),
+        'lastFinishedPublishOperation', object('id', newid(), 'status', 'Succeeded', 'operationStart', started, 'operationEnd', now('ms')))))
+    - "update(entity=bot, set=object('synchronizationstatus', syncStatus, 'publishedon', now(), 'modifiedon', now(), 'versionnumber', coalesce(bot.versionnumber, 1) add 1), merge=false)"
+
+services:
+  dataverse:
+    hosts: ['*.crm.dynamics.com', '*.crm2.dynamics.com', '*.crm3.dynamics.com', '*.crm4.dynamics.com', '*.crm5.dynamics.com',
+            '*.crm6.dynamics.com', '*.crm7.dynamics.com', '*.crm8.dynamics.com', '*.crm9.dynamics.com', '*.crm11.dynamics.com',
+            '*.crm12.dynamics.com', '*.crm14.dynamics.com', '*.crm15.dynamics.com', '*.crm16.dynamics.com', '*.crm17.dynamics.com',
+            '*.crm19.dynamics.com', '*.crm20.dynamics.com', '*.crm21.dynamics.com']
+    basePath: api/data
+    versions: [v9.2, v9.1, v9.0]
+    # No token: the pack answers itself, with the challenge of the real service (see dvAuthorize).
+    requireToken: false
+    # The Web API's answer to an entity set or segment it does not have.
+    unknownSegment: { status: 404, code: '0x8006088a', message: "Resource not found for the segment '{segment}'." }
+    audiences: ['https://*.crm.dynamics.com', 'https://*.crm2.dynamics.com', 'https://*.crm3.dynamics.com', 'https://*.crm4.dynamics.com',
+                'https://*.crm5.dynamics.com', 'https://*.crm6.dynamics.com', 'https://*.crm7.dynamics.com', 'https://*.crm8.dynamics.com',
+                'https://*.crm9.dynamics.com', 'https://*.crm11.dynamics.com', 'https://*.crm12.dynamics.com', 'https://*.crm14.dynamics.com',
+                'https://*.crm15.dynamics.com', 'https://*.crm16.dynamics.com', 'https://*.crm17.dynamics.com', 'https://*.crm19.dynamics.com',
+                'https://*.crm20.dynamics.com', 'https://*.crm21.dynamics.com']
+    namespaces: [Microsoft.Dynamics.CRM]
+    partitionByHost: true
+    resources:
+      bots:
+        collection: dvBot
+        keys: [botid]
+        pageSize: 5000
+        notFound: { code: "0x80040217", message: "Entity 'bot' With Id = {key} Does Not Exist" }
+        guard: "let(privilegeEntity='bot', privilegeSet='bots') | run(dvAuthorize)"
+        hooks:
+          beforeCreate: "run(dvStampCreate)"
+          beforeUpdate: "run(dvTouched) | run(dvStampUpdate)"
+          afterCreate: "let(entitySet='bots', entityKey=item.botid) | run(dvCreated)"
+          # An agent that still has components cannot be deleted (0x8004F01F CannotDeleteInUseComponent).
+          beforeDelete:
+            - "let(children=filterby(query('/botcomponents'), '_parentbotid_value', item.botid), botSchema=item.schemaname)"
+            - validate: "count(children) eq 0"
+              status: 400
+              code: "0x8004F01F"
+              message: "${concat('The bot(', item.botid, ') component cannot be deleted because it is referenced by ', tostring(count(children)), ' other components. For a list of referenced components, use the RetrieveDependenciesForDeleteRequest.')}"
+          # Deleting the agent also deletes the connection references it owns (named {schemaname}.cr.*).
+          afterDelete:
+            - foreach: "filter(query('/connectionreferences'), 'startswith(x.connectionreferencelogicalname, concat(botSchema, ''.''))')"
+              as: ref
+              do: "delete(at=concat('/connectionreferences/', ref.connectionreferenceid))"
+        children:
+          # POST bots({id})/Microsoft.Dynamics.CRM.PvaPublish: publishes the agent (PvaPublishResponse).
+          PvaPublish:
+            action:
+              status: 200
+              steps:
+                - "let(bot=item)"
+                - run: dvPublishBot
+                - respond:
+                    status: 200
+                    body:
+                      '@odata.context': "${concat(request.serviceRoot, '/$metadata#Microsoft.Dynamics.CRM.PvaPublishResponse')}"
+                      PublishedBotContentId: "${guid('pva-content', item.botid, now('ms'))}"
+
+      botcomponents:
+        collection: dvBotComponent
+        keys: [botcomponentid]
+        pageSize: 5000
+        notFound: { code: "0x80040217", message: "Entity 'botcomponent' With Id = {key} Does Not Exist" }
+        guard: "let(privilegeEntity='botcomponent', privilegeSet='botcomponents') | run(dvAuthorize)"
+        hooks:
+          beforeCreate: "run(dvStampCreate)"
+          beforeUpdate: "run(dvTouched) | run(dvStampUpdate)"
+          afterCreate: "let(entitySet='botcomponents', entityKey=item.botcomponentid) | run(dvCreated)"
+        children:
+          # N:N botcomponent_workflow (an agent action that runs a cloud flow): GET botcomponents({id})/botcomponent_workflow,
+          # $expand=botcomponent_workflow($select=workflowid) (live-validator.mjs:168) and POST …/botcomponent_workflow/$ref
+          # {"@odata.id": "{org}/api/data/v9.2/workflows({id})"} → 204 (associate, live-validator.mjs:850;
+          # learn.microsoft.com/power-apps/developer/data-platform/webapi/associate-disassociate-entities-using-web-api).
+          botcomponent_workflow:
+            view:
+              type: dvWorkflow
+              source: ../../workflows
+              where: "contains(coalesce(parent._workflowIds, array()), item.workflowid)"
+            keys: [workflowid]
+            deny: [POST, PATCH, PUT, DELETE]
+            notFound: { code: "0x80040217", message: "Entity 'workflow' With Id = {key} Does Not Exist" }
+            collectionChildren:
+              $ref:
+                action:
+                  access: write
+                  status: 204
+                  steps:
+                    - "let(privilegeEntity='botcomponent', privilegeSet='botcomponent_workflow') | run(dvAuthorize)"
+                    - "let(refUrl=prop(coalesce(body, object()), '@odata.id'))"
+                    - "let(refId=tolower(replace(replace(first(split(coalesce(at(split(concat('#', last(split(concat('/', coalesce(refUrl, '')), '/'))), '('), 1), ''), ')')), '{', ''), '}', '')))"
+                    - validate: "refUrl ne null and contains(tolower(refUrl), 'workflows(') and get(concat('/workflows/', refId)) ne null"
+                      status: 404
+                      code: "0x80040217"
+                      message: "${concat('Entity ''workflow'' With Id = ', coalesce(refId, ''), ' Does Not Exist')}"
+                    # undocumented: the code/status of a duplicate association. The installer tolerates 400 and 412 here
+                    # (a client's governance check); Dataverse reports DuplicateRecord.
+                    - validate: "not(contains(coalesce(parent._workflowIds, array()), refId))"
+                      status: 412
+                      code: "0x80040237"
+                      message: "Cannot insert duplicate key."
+                    - "update(entity=parent, set=object('_workflowIds', append(coalesce(parent._workflowIds, array()), refId), 'modifiedon', now()))"
+
+      connectors:
+        collection: dvConnector
+        keys: [connectorid]
+        pageSize: 5000
+        notFound: { code: "0x80040217", message: "Entity 'connector' With Id = {key} Does Not Exist" }
+        guard: "let(privilegeEntity='connector', privilegeSet='connectors') | run(dvAuthorize)"
+        hooks:
+          beforeCreate: "run(dvStampCreate)"
+          beforeUpdate: "run(dvTouched) | run(dvStampUpdate)"
+          # The custom connector definition is what the connector runtime calls: keep Power Apps in step.
+          afterUpdate:
+            - "update(at=concat('powerapps:/providers/Microsoft.PowerApps/apis/', item.connectorinternalid), set=object('_openapi', item.openapidefinition, 'properties', object('changedTime', now('ms'))))"
+          afterCreate: "let(entitySet='connectors', entityKey=item.connectorid) | run(dvCreated)"
+
+      connectionreferences:
+        collection: dvConnectionReference
+        keys: [connectionreferenceid]
+        pageSize: 5000
+        notFound: { code: "0x80040217", message: "Entity 'connectionreference' With Id = {key} Does Not Exist" }
+        guard: "let(privilegeEntity='connectionreference', privilegeSet='connectionreferences') | run(dvAuthorize)"
+        hooks:
+          beforeCreate: "run(dvStampCreate)"
+          beforeUpdate: "run(dvTouched) | run(dvStampUpdate)"
+          afterCreate: "let(entitySet='connectionreferences', entityKey=item.connectionreferenceid) | run(dvCreated)"
+
+      solutions:
+        collection: dvSolution
+        keys: [solutionid]
+        pageSize: 5000
+        notFound: { code: "0x80040217", message: "Entity 'solution' With Id = {key} Does Not Exist" }
+        guard: "let(privilegeEntity='solution', privilegeSet='solutions') | run(dvAuthorize)"
+        hooks:
+          # POST solutions {uniquename, friendlyname, version, "publisherid@odata.bind": "/publishers(<id>)"} (create an
+          # unmanaged solution, a client installer; learn.microsoft.com/power-apps/developer/
+          # data-platform/webapi/create-entity-web-api).
+          beforeCreate:
+            - run: dvStampCreate
+            - if: "request.method eq 'POST' and endswith(tolower(request.path), '/solutions')"
+              then:
+                - validate: "trim(coalesce(item.uniquename, '')) ne '' and trim(coalesce(item.friendlyname, '')) ne ''"
+                  status: 400
+                  code: "0x80040203"
+                  message: "Invalid argument. A solution needs uniquename and friendlyname."
+                - validate: "count(filterby(query('/solutions'), 'uniquename', item.uniquename)) eq 0"
+                  status: 412
+                  code: "0x80040237"
+                  message: "A record with matching key values already exists."
+                - "let(bind=prop(item, 'publisherid@odata.bind'))"
+                - "let(publisherRef=tolower(replace(replace(first(split(coalesce(at(split(concat('#', coalesce(bind, '')), '('), 1), ''), ')')), '{', ''), '}', '')))"
+                - validate: "bind ne null and get(concat('/publishers/', publisherRef)) ne null"
+                  status: 400
+                  code: "0x80040203"
+                  message: "${concat('Invalid argument. The publisher ''', coalesce(bind, ''), ''' does not exist.')}"
+                - "set(_publisherid_value=publisherRef, ismanaged=false, version=coalesce(item.version, '1.0.0.0'))"
+          beforeUpdate: "run(dvTouched) | run(dvStampUpdate)"
+          afterCreate: "let(entitySet='solutions', entityKey=item.solutionid) | run(dvCreated)"
+          # The container goes, its components stay (an unmanaged solution): only the membership rows are removed.
+          beforeDelete:
+            - "let(goneSolution=item.solutionid)"
+            - foreach: "filter(query('/solutioncomponents'), 'x._solutionid_value eq goneSolution')"
+              as: member
+              do: "delete(entity=member)"
+
+      publishers:
+        collection: dvPublisher
+        keys: [publisherid]
+        notFound: { code: "0x80040217", message: "Entity 'publisher' With Id = {key} Does Not Exist" }
+        guard: "let(privilegeEntity='publisher', privilegeSet='publishers') | run(dvAuthorize)"
+        hooks:
+          beforeCreate: "run(dvStampCreate)"
+          beforeUpdate: "run(dvTouched) | run(dvStampUpdate)"
+          afterCreate: "let(entitySet='publishers', entityKey=item.publisherid) | run(dvCreated)"
+
+      importjobs:
+        collection: dvImportJob
+        keys: [importjobid]
+        deny: [POST, PATCH, PUT]
+        notFound: { code: "0x80040217", message: "Entity 'importjob' With Id = {key} Does Not Exist" }
+        guard: "let(privilegeEntity='importjob', privilegeSet='importjobs') | run(dvAuthorize)"
+
+      systemusers:
+        collection: dvSystemUser
+        keys: [systemuserid]
+        deny: [POST, PATCH, PUT, DELETE]
+        notFound: { code: "0x80040217", message: "Entity 'systemuser' With Id = {key} Does Not Exist" }
+        guard: "let(privilegeEntity='systemuser', privilegeSet='systemusers') | run(dvAuthorize)"
+        children:
+          # GET systemusers({id})/Microsoft.Dynamics.CRM.RetrieveUserPrivileges (RetrieveUserPrivilegesResponse).
+          RetrieveUserPrivileges:
+            function:
+              steps:
+                - "let(privilegeEntity='systemuser') | run(dvAuthorize)"
+                - "let(names=iif(item._canCustomize eq true, array('prvReadbot', 'prvCreatebot', 'prvWritebot', 'prvDeletebot', 'prvReadbotcomponent', 'prvCreatebotcomponent', 'prvWritebotcomponent', 'prvDeletebotcomponent', 'prvImportCustomization', 'prvReadconnector', 'prvCreateconnector', 'prvReadconnectionreference', 'prvCreateconnectionreference', 'prvWriteconnectionreference', 'prvReadSolution', 'prvCreateSolution'), array('prvReadbot', 'prvReadbotcomponent', 'prvReadconnector', 'prvReadconnectionreference', 'prvReadSolution')))"
+                - "return(object('@odata.context', concat(request.serviceRoot, '/$metadata#Microsoft.Dynamics.CRM.RetrieveUserPrivilegesResponse'), 'RolePrivileges', mapitems(names, 'object(''Depth'', ''Global'', ''PrivilegeId'', guid(''privilege'', x), ''BusinessUnitId'', guid(''businessunit'', orgHost), ''PrivilegeName'', x)')))"
+          # GET systemusers({id})/Microsoft.Dynamics.CRM.RetrievePrincipalAccess(Target=@t)?@t={"@odata.id":"workflows(<id>)"}
+          # (RetrievePrincipalAccessResponse {AccessRights}; learn.microsoft.com/power-apps/developer/data-platform/webapi/
+          # reference/retrieveprincipalaccess). The record must exist (404 otherwise, which the installer's
+          # canCreateWorkflows treats as "unknown" and then probes workflows?$top=1, studio.mjs:1214-1216).
+          RetrievePrincipalAccess:
+            function:
+              steps:
+                - "let(privilegeEntity='systemuser') | run(dvAuthorize)"
+                - "let(principal=item)"
+                - run: dvRecordParameter
+                - "let(full=principal._canCustomize eq true or target._ownerid_value eq principal.systemuserid)"
+                - "return(object('@odata.context', concat(request.serviceRoot, '/$metadata#Microsoft.Dynamics.CRM.RetrievePrincipalAccessResponse'), 'AccessRights', iif(full, 'ReadAccess, WriteAccess, AppendAccess, AppendToAccess, CreateAccess, DeleteAccess, ShareAccess, AssignAccess', 'ReadAccess')))"
+
+      # Security roles (GET roles?$filter=_roletemplateid_value eq {template}&$expand=systemuserroles_association(...),
+      # live-validator.mjs:124). Read-only here; the organization's predefined roles are created by dvEnsureOrg.
+      roles:
+        collection: dvRole
+        keys: [roleid]
+        deny: [POST, PATCH, PUT, DELETE]
+        notFound: { code: "0x80040217", message: "Entity 'role' With Id = {key} Does Not Exist" }
+        guard: "let(privilegeEntity='role', privilegeSet='roles') | run(dvAuthorize)"
+
+      # Teams (GET teams({id})?$select=name,teamtype&$expand=teammembership_association(...), live-validator.mjs:233).
+      teams:
+        collection: dvTeam
+        keys: [teamid]
+        deny: [POST, PATCH, PUT, DELETE]
+        notFound: { code: "0x80040217", message: "Entity 'team' With Id = {key} Does Not Exist" }
+        guard: "let(privilegeEntity='team', privilegeSet='teams') | run(dvAuthorize)"
+
+      # Processes; the installer's OneDrive route imports the cloud flow "Sample MCP Call" with its solution, then
+      # PATCHes workflows({id}) {statecode: 1, statuscode: 2} (turn on), reads it back and DELETEs it on replace
+      # (live-validator.mjs:187, 789, 846; studio.mjs:1216 workflows?$top=1&$select=workflowid).
+      workflows:
+        collection: dvWorkflow
+        keys: [workflowid]
+        pageSize: 5000
+        notFound: { code: "0x80040217", message: "Entity 'workflow' With Id = {key} Does Not Exist" }
+        guard: "let(privilegeEntity='workflow', privilegeSet='workflows') | run(dvAuthorize)"
+        hooks:
+          beforeCreate: "run(dvStampCreate)"
+          beforeUpdate:
+            - run: dvTouched
+            - run: dvStampUpdate
+            # statecode/statuscode pairs of a process: 0 Draft/1, 1 Activated/2
+            # (learn.microsoft.com/power-apps/developer/data-platform/reference/entities/workflow#BKMK_StateCode).
+            - "let(nextState=coalesce(body.statecode, item.statecode), nextStatus=coalesce(body.statuscode, iif(body.statecode eq 1, 2, iif(body.statecode eq 0, 1, item.statuscode))))"
+            - validate: "(nextState eq 0 and nextStatus eq 1) or (nextState eq 1 and nextStatus eq 2)"
+              status: 400
+              code: "0x80040203"
+              message: "${concat(tostring(nextStatus), ' is not a valid status code for state code WorkflowState.', iif(nextState eq 1, 'Activated', 'Draft'), ' on workflow with Id ', item.workflowid, '.')}"
+          afterCreate: "let(entitySet='workflows', entityKey=item.workflowid) | run(dvCreated)"
+          beforeDelete:
+            # Agent actions that run this flow lose the link.
+            - "let(goneFlow=item.workflowid)"
+            - foreach: "filter(query('/botcomponents'), 'contains(coalesce(x._workflowIds, array()), goneFlow)')"
+              as: c
+              do: "update(entity=c, set=object('_workflowIds', filter(c._workflowIds, 'x ne goneFlow')))"
+
+      # Environment variables (GET environmentvariabledefinitions?$expand=environmentvariabledefinition_environmentvariablevalue
+      # ($select=value), import-diagnosis.mjs:99).
+      environmentvariabledefinitions:
+        collection: dvEnvVarDefinition
+        keys: [environmentvariabledefinitionid]
+        notFound: { code: "0x80040217", message: "Entity 'environmentvariabledefinition' With Id = {key} Does Not Exist" }
+        guard: "let(privilegeEntity='environmentvariabledefinition', privilegeSet='environmentvariabledefinitions') | run(dvAuthorize)"
+        hooks:
+          beforeCreate: "run(dvStampCreate)"
+          afterCreate: "let(entitySet='environmentvariabledefinitions', entityKey=item.environmentvariabledefinitionid) | run(dvCreated)"
+      environmentvariablevalues:
+        collection: dvEnvVarValue
+        keys: [environmentvariablevalueid]
+        notFound: { code: "0x80040217", message: "Entity 'environmentvariablevalue' With Id = {key} Does Not Exist" }
+        guard: "let(privilegeEntity='environmentvariablevalue', privilegeSet='environmentvariablevalues') | run(dvAuthorize)"
+        hooks:
+          beforeCreate:
+            - run: dvStampCreate
+            - "let(defBind=prop(item, 'EnvironmentVariableDefinitionId@odata.bind'))"
+            - "set(_environmentvariabledefinitionid_value=tolower(first(split(coalesce(at(split(concat('#', coalesce(defBind, '')), '('), 1), ''), ')'))), when=defBind ne null)"
+          afterCreate: "let(entitySet='environmentvariablevalues', entityKey=item.environmentvariablevalueid) | run(dvCreated)"
+
+      solutioncomponents:
+        collection: dvSolutionComponent
+        keys: [solutioncomponentid]
+        deny: [POST, PATCH, PUT, DELETE]
+        notFound: { code: "0x80040217", message: "Entity 'solutioncomponent' With Id = {key} Does Not Exist" }
+        guard: "let(privilegeEntity='solutioncomponent', privilegeSet='solutioncomponents') | run(dvAuthorize)"
+
+      # GET RetrieveSharedPrincipalsAndAccess(Target=@t)?@t={'@odata.id':'bots(<id>)'}: who the record is shared with
+      # (RetrieveSharedPrincipalsAndAccessResponse {PrincipalAccesses: [{AccessMask, Principal}]}, live-validator.mjs:225;
+      # learn.microsoft.com/power-apps/developer/data-platform/webapi/reference/retrievesharedprincipalsandaccess).
+      RetrieveSharedPrincipalsAndAccess:
+        function:
+          steps:
+            - "let(privilegeEntity='principalobjectaccess') | run(dvAuthorize)"
+            - run: dvRecordParameter
+            - >-
+              return(object('@odata.context', concat(request.serviceRoot, '/$metadata#Microsoft.Dynamics.CRM.RetrieveSharedPrincipalsAndAccessResponse'),
+                'PrincipalAccesses', mapitems(coalesce(target._sharedWith, array()), 'object(''AccessMask'', s.mask,
+                  ''Principal'', object(''@odata.type'', concat(''#Microsoft.Dynamics.CRM.'', s.type), ''ownerid'', s.id))', 's')))
+
+      # POST GrantAccess {Target: {"@odata.type": "Microsoft.Dynamics.CRM.bot", botid}, PrincipalAccess: {Principal:
+      # {"@odata.type": "Microsoft.Dynamics.CRM.systemuser"|"…team", systemuserid|teamid}, AccessMask}} → 204: shares a
+      # record (learn.microsoft.com/power-apps/developer/data-platform/webapi/reference/grantaccess). Only the owner or a
+      # user who may customize the organization shares.
+      GrantAccess:
+        action:
+          status: 204
+          steps:
+            - "let(privilegeEntity='principalobjectaccess', privilegeSet='GrantAccess') | run(dvAuthorize)"
+            - "let(targetLogical=last(split(coalesce(prop(body.Target, '@odata.type'), ''), '.')))"
+            - "let(targetSet=concat(targetLogical, 's'), targetId=tolower(coalesce(prop(body.Target, concat(targetLogical, 'id')), '')))"
+            - "let(target=iif(targetLogical eq null, null, get(concat('/', targetSet, '/', targetId))))"
+            - validate: "target ne null"
+              status: 404
+              code: "0x80040217"
+              message: "${concat('Entity ''', targetLogical, ''' With Id = ', targetId, ' Does Not Exist')}"
+            - "let(principalType=last(split(coalesce(prop(body.PrincipalAccess.Principal, '@odata.type'), ''), '.')))"
+            - "let(principalId=tolower(coalesce(prop(body.PrincipalAccess.Principal, concat(principalType, 'id')), '')))"
+            - validate: "(principalType eq 'systemuser' or principalType eq 'team') and get(concat('/', principalType, 's/', principalId)) ne null"
+              status: 404
+              code: "0x80040217"
+              message: "${concat('Entity ''', principalType, ''' With Id = ', principalId, ' Does Not Exist')}"
+            - "let(mask=coalesce(body.PrincipalAccess.AccessMask, 'ReadAccess'))"
+            - "update(entity=target, set=object('_sharedWith', append(filter(coalesce(target._sharedWith, array()), 'x.id ne principalId'), object('type', principalType, 'id', principalId, 'mask', mask))))"
+
+      # POST AddSolutionComponent {ComponentId, ComponentType, SolutionUniqueName, AddRequiredComponents,
+      # DoNotIncludeSubcomponents} → AddSolutionComponentResponse {id} (exportSolutionToDir, studio.mjs:859;
+      # learn.microsoft.com/power-apps/developer/data-platform/webapi/reference/addsolutioncomponent).
+      AddSolutionComponent:
+        action:
+          status: 200
+          steps:
+            - "let(privilegeEntity='solution', privilegeSet='AddSolutionComponent') | run(dvAuthorize)"
+            - "let(solution=first(filterby(query('/solutions'), 'uniquename', coalesce(body.SolutionUniqueName, ''))))"
+            - validate: "solution ne null"
+              status: 404
+              code: "0x80040217"
+              message: "${concat('The solution ''', coalesce(body.SolutionUniqueName, ''), ''' does not exist.')}"
+            - "let(types=settings.dataverse.componentTypes, componentId=tolower(coalesce(body.ComponentId, '')), componentType=int(coalesce(body.ComponentType, 0)))"
+            - "let(componentSet=iif(componentType eq types.bot, 'bots', iif(componentType eq types.botcomponent, 'botcomponents', iif(componentType eq types.connector, 'connectors', iif(componentType eq types.connectionreference, 'connectionreferences', iif(componentType eq types.workflow, 'workflows', null))))))"
+            - validate: "componentSet ne null and get(concat('/', componentSet, '/', componentId)) ne null"
+              status: 404
+              code: "0x80040217"
+              message: "${concat('The component ', componentId, ' of type ', tostring(componentType), ' does not exist.')}"
+            - "let(existingComponent=first(filter(query('/solutioncomponents'), 'x.objectid eq componentId and x._solutionid_value eq solution.solutionid')))"
+            - if: "existingComponent eq null"
+              then: "create(in='/solutioncomponents', value=object('solutioncomponentid', guid('solutioncomponent', solution.solutionid, componentId), 'objectid', componentId, 'componenttype', componentType, 'rootcomponentbehavior', 0, 'ismetadata', false, '_solutionid_value', solution.solutionid, 'createdon', now(), 'modifiedon', now()), as='existingComponent')"
+            - "return(object('@odata.context', concat(request.serviceRoot, '/$metadata#Microsoft.Dynamics.CRM.AddSolutionComponentResponse'), 'id', existingComponent.solutioncomponentid))"
+
+      # GET WhoAmI (WhoAmIResponse). The caller's systemuser is registered by dvAuthorize (dvEnsureUser).
+      # POST ExportSolution {SolutionName, Managed} → ExportSolutionResponse {ExportSolutionFile}: the solution as a
+      # base64 zip in the layout ImportSolution reads (exportSolutionToDir, studio.mjs:863; learn.microsoft.com/
+      # power-apps/developer/data-platform/webapi/reference/exportsolution). The package holds the solution's components
+      # and what they need: an agent brings its components, those their connection references and cloud flows, a
+      # reference to a custom connector that connector. Only platform components (connector, cloud flow) are listed
+      # as RootComponents; agents and their parts travel in their own folders.
+      ExportSolution:
+        action:
+          status: 200
+          steps:
+            - "let(privilegeEntity='solution', privilegeSet='solutions') | run(dvAuthorize)"
+            - "let(solution=first(filterby(query('/solutions'), 'uniquename', coalesce(body.SolutionName, ''))))"
+            # ExportMissingSolutionError / ExportManagedSolutionError
+            # (learn.microsoft.com/power-apps/developer/data-platform/reference/web-service-error-codes).
+            - validate: "solution ne null"
+              status: 400
+              code: "0x80048037"
+              message: "An error occurred while exporting a solution. The solution does not exist in this system."
+            - validate: "solution.ismanaged ne true"
+              status: 400
+              code: "0x80048036"
+              message: "An error occurred while exporting a solution. Managed solutions cannot be exported."
+            # ---- what the solution holds
+            - "let(types=settings.dataverse.componentTypes, memberIds=mapitems(filter(query('/solutioncomponents'), 'x._solutionid_value eq solution.solutionid'), 'x.objectid'))"
+            - "let(bots=sortby(filter(query('/bots'), 'contains(memberIds, x.botid)'), 'schemaname', 'asc'))"
+            - "let(botIds=mapitems(bots, 'x.botid'))"
+            - "let(components=sortby(filter(query('/botcomponents'), 'contains(memberIds, x.botcomponentid) or (x._parentbotid_value ne null and contains(botIds, x._parentbotid_value))'), 'schemaname', 'asc'))"
+            - "let(linkedReferences=flatten(mapitems(components, 'coalesce(x._connectionReferences, array())')))"
+            - "let(references=sortby(filter(query('/connectionreferences'), 'contains(memberIds, x.connectionreferenceid) or contains(linkedReferences, x.connectionreferencelogicalname)'), 'connectionreferencelogicalname', 'asc'))"
+            - "let(customIds=mapitems(references, 'x._customconnectorid_value'))"
+            - "let(connectors=sortby(filter(query('/connectors'), 'contains(memberIds, x.connectorid) or contains(customIds, x.connectorid)'), 'name', 'asc'))"
+            - "let(flowIds=flatten(mapitems(components, 'coalesce(x._workflowIds, array())')))"
+            - "let(flows=sortby(filter(query('/workflows'), 'contains(memberIds, x.workflowid) or contains(flowIds, x.workflowid)'), 'name', 'asc'))"
+            - "let(publisher=iif(solution._publisherid_value eq null, null, get(concat('/publishers/', solution._publisherid_value))))"
+            - "let(files=array(), dataParts=array(), hasIcon=false)"
+            # ---- solution.xml
+            - "let(addressFields=array('AddressTypeCode', 'City', 'County', 'Country', 'Fax', 'FreightTermsCode', 'ImportSequenceNumber', 'Latitude', 'Line1', 'Line2', 'Line3', 'Longitude', 'Name', 'PostalCode', 'PostOfficeBox', 'PrimaryContactName', 'ShippingMethodCode', 'StateOrProvince', 'Telephone1', 'Telephone2', 'Telephone3', 'TimeZoneRuleVersionNumber', 'UPSZone', 'UTCOffset', 'UTCConversionTimeZoneCode'))"
+            - "let(addressLines=array(), rootLines=array())"
+            - foreach: "addressFields"
+              as: field
+              do: >-
+                assign(addressLines=append(addressLines, concat('          <', field, ' xsi:nil="true"></', field, '>')))
+            - foreach: "connectors"
+              as: c
+              do: >-
+                assign(rootLines=append(rootLines, concat('      <RootComponent type="', types.connector, '" id="{', c.connectorid, '}" schemaName="', xmlencode(c.name), '" behavior="0" />')))
+            - foreach: "flows"
+              as: f
+              do: >-
+                assign(rootLines=append(rootLines, concat('      <RootComponent type="', types.workflow, '" id="{', f.workflowid, '}" behavior="0" />')))
+            - >-
+              let(solutionXml=lines(
+                '<ImportExportXml version="9.2.26112.144" SolutionPackageVersion="9.2" languagecode="1033" generatedBy="CrmLive" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" OrganizationVersion="9.2.26112.144" OrganizationSchemaType="Standard" CRMServerServiceabilityVersion="9.2.26112.00144">',
+                '  <SolutionManifest>',
+                concat('    <UniqueName>', xmlencode(solution.uniquename), '</UniqueName>'),
+                '    <LocalizedNames>',
+                concat('      <LocalizedName description="', xmlencode(coalesce(solution.friendlyname, solution.uniquename)), '" languagecode="1033" />'),
+                '    </LocalizedNames>',
+                iif(coalesce(solution.description) eq null, array('    <Descriptions />'),
+                  array('    <Descriptions>', concat('      <Description description="', xmlencode(solution.description), '" languagecode="1033" />'), '    </Descriptions>')),
+                concat('    <Version>', xmlencode(coalesce(solution.version, '1.0.0.0')), '</Version>'),
+                concat('    <Managed>', iif(body.Managed eq true, '1', '0'), '</Managed>'),
+                '    <Publisher>',
+                concat('      <UniqueName>', xmlencode(publisher.uniquename), '</UniqueName>'),
+                '      <LocalizedNames>',
+                concat('        <LocalizedName description="', xmlencode(coalesce(publisher.friendlyname, publisher.uniquename)), '" languagecode="1033" />'),
+                '      </LocalizedNames>',
+                '      <Descriptions />',
+                '      <EMailAddress xsi:nil="true"></EMailAddress>',
+                '      <SupportingWebsiteUrl xsi:nil="true"></SupportingWebsiteUrl>',
+                concat('      <CustomizationPrefix>', xmlencode(publisher.customizationprefix), '</CustomizationPrefix>'),
+                concat('      <CustomizationOptionValuePrefix>', publisher.customizationoptionvalueprefix, '</CustomizationOptionValuePrefix>'),
+                '      <Addresses>',
+                '        <Address>', '          <AddressNumber>1</AddressNumber>', addressLines, '        </Address>',
+                '        <Address>', '          <AddressNumber>2</AddressNumber>', addressLines, '        </Address>',
+                '      </Addresses>',
+                '    </Publisher>',
+                iif(count(rootLines) eq 0, array('    <RootComponents />'), array('    <RootComponents>', rootLines, '    </RootComponents>')),
+                '    <MissingDependencies />',
+                '  </SolutionManifest>',
+                '</ImportExportXml>'))
+            - "assign(files=append(files, object('name', 'solution.xml', 'text', solutionXml)))"
+            # ---- customizations.xml: cloud flows, custom connectors, connection references (+ their parts)
+            - "let(flowLines=array(), connectorLines=array(), referenceLines=array())"
+            - foreach: "flows"
+              as: f
+              do:
+                - "let(flowFile=concat('Workflows/', replace(coalesce(f.name, 'Flow'), ' ', ''), '-', toupper(f.workflowid), '.json'))"
+                - >-
+                  assign(flowLines=append(flowLines,
+                    concat('    <Workflow WorkflowId="{', f.workflowid, '}" Name="', xmlencode(f.name), '">'),
+                    concat('      <JsonFileName>/', xmlencode(flowFile), '</JsonFileName>'),
+                    concat('      <Type>', coalesce(f.type, 1), '</Type>'),
+                    '      <Subprocess>0</Subprocess>',
+                    concat('      <Category>', coalesce(f.category, 5), '</Category>'),
+                    '      <Mode>0</Mode>',
+                    '      <Scope>4</Scope>',
+                    '      <OnDemand>0</OnDemand>',
+                    '      <TriggerOnCreate>0</TriggerOnCreate>',
+                    '      <TriggerOnDelete>0</TriggerOnDelete>',
+                    '      <AsyncAutodelete>0</AsyncAutodelete>',
+                    '      <SyncWorkflowLogOnFailure>0</SyncWorkflowLogOnFailure>',
+                    concat('      <StateCode>', coalesce(f.statecode, 0), '</StateCode>'),
+                    concat('      <StatusCode>', coalesce(f.statuscode, 1), '</StatusCode>'),
+                    '      <RunAs>1</RunAs>',
+                    '      <IsTransacted>1</IsTransacted>',
+                    '      <IntroducedVersion>1.0.0.0</IntroducedVersion>',
+                    '      <IsCustomizable>1</IsCustomizable>',
+                    concat('      <PrimaryEntity>', xmlencode(coalesce(f.primaryentity, 'none')), '</PrimaryEntity>'),
+                    '      <LocalizedNames>',
+                    concat('        <LocalizedName languagecode="1033" description="', xmlencode(f.name), '" />'),
+                    '      </LocalizedNames>',
+                    '    </Workflow>'))
+                - "assign(files=append(files, object('name', flowFile, 'text', coalesce(f.clientdata, ''))))"
+            - foreach: "connectors"
+              as: c
+              do:
+                - "let(part=concat('Connector/', c.name))"
+                - >-
+                  assign(connectorLines=append(connectorLines,
+                    '    <Connector>',
+                    concat('      <connectorid>', c.connectorid, '</connectorid>'),
+                    iif(coalesce(c.description) eq null, null, concat('      <description>', xmlencode(c.description), '</description>')),
+                    concat('      <displayname>', xmlencode(coalesce(c.displayname, c.name)), '</displayname>'),
+                    iif(coalesce(c.iconbrandcolor) eq null, null, concat('      <iconbrandcolor>', xmlencode(c.iconbrandcolor), '</iconbrandcolor>')),
+                    concat('      <name>', xmlencode(c.name), '</name>'),
+                    concat('      <connectortype>', coalesce(c.connectortype, 1), '</connectortype>'),
+                    iif(c.openapidefinition eq null, null, concat('      <openapidefinition>/', xmlencode(part), '_openapidefinition.json</openapidefinition>')),
+                    iif(c.connectionparameters eq null, null, concat('      <connectionparameters>/', xmlencode(part), '_connectionparameters.json</connectionparameters>')),
+                    iif(c.policytemplateinstances eq null, null, concat('      <policytemplateinstances>/', xmlencode(part), '_policytemplateinstances.json</policytemplateinstances>')),
+                    iif(c._iconblob eq null, null, concat('      <iconblob>/', xmlencode(part), '_iconblob.Png</iconblob>')),
+                    '    </Connector>'))
+                - "assign(files=append(files, object('name', concat(part, '_openapidefinition.json'), 'text', c.openapidefinition)), when=c.openapidefinition ne null)"
+                - "assign(files=append(files, object('name', concat(part, '_connectionparameters.json'), 'text', c.connectionparameters)), when=c.connectionparameters ne null)"
+                - "assign(files=append(files, object('name', concat(part, '_policytemplateinstances.json'), 'text', c.policytemplateinstances)), when=c.policytemplateinstances ne null)"
+                - "assign(files=append(files, object('name', concat(part, '_iconblob.Png'), 'base64', c._iconblob)), hasIcon=true, when=c._iconblob ne null)"
+            - foreach: "references"
+              as: r
+              do:
+                - >-
+                  assign(referenceLines=append(referenceLines,
+                    concat('    <connectionreference connectionreferencelogicalname="', xmlencode(r.connectionreferencelogicalname), '">'),
+                    concat('      <connectionreferencedisplayname>', xmlencode(coalesce(r.connectionreferencedisplayname, r.connectionreferencelogicalname)), '</connectionreferencedisplayname>'),
+                    concat('      <connectorid>', xmlencode(r.connectorid), '</connectorid>'),
+                    iif(r._customconnectorid_value eq null, null, array('      <customconnectorid>', concat('        <connectorid>', r._customconnectorid_value, '</connectorid>'), '      </customconnectorid>')),
+                    '      <iscustomizable>0</iscustomizable>',
+                    '      <promptingbehavior>0</promptingbehavior>',
+                    '      <statecode>0</statecode>',
+                    '      <statuscode>1</statuscode>',
+                    '    </connectionreference>'))
+            - >-
+              let(customizationsXml=lines(
+                '<ImportExportXml xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" OrganizationVersion="9.2.26112.144" OrganizationSchemaType="Standard" CRMServerServiceabilityVersion="9.2.26112.00144">',
+                '  <Entities></Entities>',
+                '  <Roles></Roles>',
+                iif(count(flowLines) eq 0, array('  <Workflows></Workflows>'), array('  <Workflows>', flowLines, '  </Workflows>')),
+                '  <FieldSecurityProfiles></FieldSecurityProfiles>',
+                '  <Templates />',
+                '  <EntityMaps />',
+                '  <EntityRelationships />',
+                '  <OrganizationSettings />',
+                '  <optionsets />',
+                '  <CustomControls />',
+                '  <EntityDataProviders />',
+                iif(count(connectorLines) eq 0, null, array('  <Connectors>', connectorLines, '  </Connectors>')),
+                iif(count(referenceLines) eq 0, null, array('  <connectionreferences>', referenceLines, '  </connectionreferences>')),
+                '  <Languages>',
+                '    <Language>1033</Language>',
+                '  </Languages>',
+                '</ImportExportXml>'))
+            - "assign(files=append(files, object('name', 'customizations.xml', 'text', customizationsXml)))"
+            # ---- agents (bots/{schema}/bot.xml + configuration.json): the columns in alphabetical order
+            - foreach: "bots"
+              as: b
+              do:
+                - >-
+                  let(botXml=lines(
+                    concat('<bot schemaname="', xmlencode(b.schemaname), '">'),
+                    iif(b.accesscontrolpolicy eq null, null, concat('  <accesscontrolpolicy>', b.accesscontrolpolicy, '</accesscontrolpolicy>')),
+                    iif(coalesce(b._agentlifecycle) eq null, null, concat('  <agentlifecycle>', b._agentlifecycle, '</agentlifecycle>')),
+                    iif(b.authenticationmode eq null, null, concat('  <authenticationmode>', b.authenticationmode, '</authenticationmode>')),
+                    iif(b.authenticationtrigger eq null, null, concat('  <authenticationtrigger>', b.authenticationtrigger, '</authenticationtrigger>')),
+                    iif(coalesce(b._iconbase64) eq null, null, concat('  <iconbase64>', b._iconbase64, '</iconbase64>')),
+                    concat('  <iscustomizable>', iif(b._iscustomizable eq false, 0, 1), '</iscustomizable>'),
+                    concat('  <language>', coalesce(b.language, 1033), '</language>'),
+                    concat('  <name>', xmlencode(coalesce(b.name, b.schemaname)), '</name>'),
+                    iif(b.runtimeprovider eq null, null, concat('  <runtimeprovider>', b.runtimeprovider, '</runtimeprovider>')),
+                    iif(coalesce(b.template) eq null, null, concat('  <template>', xmlencode(b.template), '</template>')),
+                    iif(coalesce(b._timezoneruleversionnumber) eq null, null, concat('  <timezoneruleversionnumber>', b._timezoneruleversionnumber, '</timezoneruleversionnumber>')),
+                    '</bot>'))
+                - "assign(files=append(files, object('name', concat('bots/', b.schemaname, '/bot.xml'), 'text', botXml)))"
+                - "assign(files=append(files, object('name', concat('bots/', b.schemaname, '/configuration.json'), 'text', b.configuration)), when=b.configuration ne null)"
+            # ---- agent components (botcomponents/{schema}/botcomponent.xml + data) and their N:N links (Assets/)
+            - "let(referenceLinks=array(), flowLinks=array())"
+            - foreach: "components"
+              as: c
+              do:
+                - "let(parentBot=iif(c._parentbotid_value eq null, null, get(concat('/bots/', c._parentbotid_value))))"
+                - >-
+                  let(componentXml=lines(
+                    concat('<botcomponent schemaname="', xmlencode(c.schemaname), '">'),
+                    iif(c.componenttype eq null, null, concat('  <componenttype>', c.componenttype, '</componenttype>')),
+                    iif(coalesce(c.description) eq null, null, concat('  <description>', xmlencode(c.description), '</description>')),
+                    concat('  <iscustomizable>', iif(c._iscustomizable eq false, 0, 1), '</iscustomizable>'),
+                    concat('  <name>', xmlencode(coalesce(c.name, c.schemaname)), '</name>'),
+                    iif(parentBot eq null, null, array('  <parentbotid>', concat('    <schemaname>', xmlencode(parentBot.schemaname), '</schemaname>'), '  </parentbotid>')),
+                    concat('  <statecode>', coalesce(c.statecode, 0), '</statecode>'),
+                    concat('  <statuscode>', coalesce(c.statuscode, 1), '</statuscode>'),
+                    '</botcomponent>'))
+                - "assign(files=append(files, object('name', concat('botcomponents/', c.schemaname, '/botcomponent.xml'), 'text', componentXml)))"
+                - if: "c.data ne null"
+                  then:
+                    - "assign(files=append(files, object('name', concat('botcomponents/', c.schemaname, '/data'), 'text', c.data)))"
+                    - >-
+                      assign(dataParts=append(dataParts, concat('<Override PartName="/botcomponents/', xmlencode(c.schemaname), '/data" ContentType="application/octet-stream" />')))
+                - foreach: "coalesce(c._connectionReferences, array())"
+                  as: logical
+                  do: >-
+                    assign(referenceLinks=append(referenceLinks,
+                      concat('  <botcomponent_connectionreference botcomponentid.schemaname="', xmlencode(c.schemaname), '" connectionreferenceid.connectionreferencelogicalname="', xmlencode(logical), '">'),
+                      '    <iscustomizable>1</iscustomizable>',
+                      '  </botcomponent_connectionreference>'))
+                - foreach: "coalesce(c._workflowIds, array())"
+                  as: flowId
+                  do: >-
+                    assign(flowLinks=append(flowLinks,
+                      concat('  <botcomponent_workflow botcomponentid.schemaname="', xmlencode(c.schemaname), '" workflowid.workflowid="', flowId, '">'),
+                      '    <iscustomizable>1</iscustomizable>',
+                      '  </botcomponent_workflow>'))
+            - "assign(files=append(files, object('name', 'Assets/botcomponent_connectionreferenceset.xml', 'text', lines('<botcomponent_connectionreferenceset>', referenceLinks, '</botcomponent_connectionreferenceset>'))), when=count(referenceLinks) gt 0)"
+            - "assign(files=append(files, object('name', 'Assets/botcomponent_workflowset.xml', 'text', lines('<botcomponent_workflowset>', flowLinks, '</botcomponent_workflowset>'))), when=count(flowLinks) gt 0)"
+            # ---- [Content_Types].xml (one line, with a byte order mark)
+            - >-
+              let(contentTypes=concat(
+                '<?xml version="1.0" encoding="utf-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">',
+                '<Default Extension="xml" ContentType="application/octet-stream" /><Default Extension="json" ContentType="application/octet-stream" />',
+                iif(hasIcon, '<Default Extension="Png" ContentType="application/octet-stream" />', ''),
+                join(dataParts, ''),
+                '</Types>'))
+            - "assign(files=append(files, object('name', '[Content_Types].xml', 'text', contentTypes, 'bom', true)))"
+            - "return(object('@odata.context', concat(request.serviceRoot, '/$metadata#Microsoft.Dynamics.CRM.ExportSolutionResponse'), 'ExportSolutionFile', zip(files)))"
+
+      WhoAmI:
+        function:
+          steps:
+            - "let(privilegeEntity='systemuser') | run(dvAuthorize)"
+            - if: "get(concat('/systemusers/', systemUserId)) eq null"
+              then:
+                - "create(in='/systemusers', value=object('systemuserid', systemUserId, 'azureactivedirectoryobjectid', caller.oid, 'domainname', caller.upn, 'fullname', caller.name, 'isdisabled', false, 'accessmode', 0, '_canCustomize', canCustomize))"
+            - "return(object('@odata.context', concat(request.serviceRoot, '/$metadata#Microsoft.Dynamics.CRM.WhoAmIResponse'), 'BusinessUnitId', guid('businessunit', orgHost), 'UserId', systemUserId, 'OrganizationId', env.properties.linkedEnvironmentMetadata.resourceId))"
+
+      # GET RetrieveDependenciesForDelete(ObjectId=…,ComponentType=…): the components that block deleting one
+      # (Collection(dependency)). An agent is blocked by its components; a custom connector by its connection references.
+      RetrieveDependenciesForDelete:
+        function:
+          context: dependencies
+          steps:
+            - "let(privilegeEntity='dependency') | run(dvAuthorize)"
+            - validate: "params.ObjectId ne null and params.ComponentType ne null"
+              status: 400
+              code: "0x80040203"
+              message: "Invalid argument. RetrieveDependenciesForDelete requires ObjectId and ComponentType."
+            - "let(objectId=tolower(tostring(params.ObjectId)), componentType=int(params.ComponentType), types=settings.dataverse.componentTypes)"
+            - "let(bot=iif(componentType eq types.bot, get(concat('/bots/', objectId)), null), connector=iif(componentType eq types.connector, get(concat('/connectors/', objectId)), null))"
+            - "let(dependents=array())"
+            - if: "bot ne null"
+              then:
+                - "assign(dependents=mapitems(filterby(query('/botcomponents'), '_parentbotid_value', objectId), 'object(''id'', x.botcomponentid, ''type'', types.botcomponent, ''parent'', objectId)'))"
+            - if: "connector ne null"
+              then:
+                - "assign(dependents=mapitems(filterby(query('/connectionreferences'), '_customconnectorid_value', objectId), 'object(''id'', x.connectionreferenceid, ''type'', types.connectionreference, ''parent'', null)'))"
+            - >-
+              return(object('value', mapitems(dependents, 'object(''dependencyid'', guid(''dependency'', objectId, x.id), ''dependencytype'', 2,
+                ''requiredcomponentobjectid'', objectId, ''requiredcomponenttype'', componentType, ''requiredcomponentparentid'', null,
+                ''dependentcomponentobjectid'', x.id, ''dependentcomponenttype'', x.type, ''dependentcomponentparentid'', x.parent)')))
+
+      # POST ImportSolution {CustomizationFile (base64 zip), OverwriteUnmanagedCustomizations, PublishWorkflows, ImportJobId}:
+      # 204 No Content. Unpacks solution.xml, customizations.xml (connectors, connection references), Connector/*,
+      # bots/{schema}/bot.xml + configuration.json and botcomponents/{schema}/botcomponent.xml + data, registers custom
+      # connectors with Power Apps (a per-environment api name shared_{name}-5f{hash}, which the custom connection
+      # references are rewritten to) and publishes the imported agents.
+      ImportSolution:
+        action:
+          status: 204
+          steps:
+            - "let(privilegeEntity='bot', privilegeSet='solutions') | run(dvAuthorize)"
+            - "let(entries=unzip(coalesce(body.CustomizationFile, '')))"
+            - validate: "entries ne null and count(filterby(entries, 'name', 'solution.xml')) eq 1 and count(filterby(entries, 'name', 'customizations.xml')) eq 1 and count(filterby(entries, 'name', '[Content_Types].xml')) eq 1"
+              status: 400
+              code: "0x80048060"
+              message: "The solution file is invalid. The compressed file must contain the following files at its root: solution.xml, customizations.xml, and [Content_Types].xml. Customization files exported from previous versions of Microsoft Dynamics 365 are not supported."
+            - "let(solXml=coalesce(first(filterby(entries, 'name', 'solution.xml')).text, ''), custXml=coalesce(first(filterby(entries, 'name', 'customizations.xml')).text, ''))"
+            - "let(manifest=coalesce(at(split(concat('#', solXml), '<SolutionManifest>'), 1), ''))"
+            - "let(uniqueName=first(split(coalesce(at(split(concat('#', manifest), '<UniqueName>'), 1), ''), '</UniqueName>')))"
+            - validate: "uniqueName ne null and uniqueName ne ''"
+              status: 400
+              code: "0x80048060"
+              message: "The solution file is invalid: solution.xml has no SolutionManifest/UniqueName."
+            - "let(friendlyName=first(split(coalesce(at(split(concat('#', manifest), '<LocalizedName description=\"'), 1), ''), '\"')))"
+            - "let(solVersion=first(split(coalesce(at(split(concat('#', manifest), '<Version>'), 1), ''), '</Version>')), isManaged=first(split(coalesce(at(split(concat('#', manifest), '<Managed>'), 1), ''), '</Managed>')) eq '1')"
+            # The solution's own <Descriptions> (before <Publisher>); the installer embeds its definition hash there and
+            # reads it back from solutions.description (studio.mjs:763, live-validator.mjs:146-156).
+            - "let(solDescription=first(split(coalesce(at(split(concat('#', first(split(manifest, '<Publisher>'))), '<Description description=\"'), 1), ''), '\"')))"
+            - "let(pubXml=coalesce(at(split(concat('#', manifest), '<Publisher>'), 1), ''))"
+            - "let(pubUnique=first(split(coalesce(at(split(concat('#', pubXml), '<UniqueName>'), 1), ''), '</UniqueName>')), pubName=first(split(coalesce(at(split(concat('#', pubXml), '<LocalizedName description=\"'), 1), ''), '\"')), pubPrefix=first(split(coalesce(at(split(concat('#', pubXml), '<CustomizationPrefix>'), 1), ''), '</CustomizationPrefix>')), pubOption=first(split(coalesce(at(split(concat('#', pubXml), '<CustomizationOptionValuePrefix>'), 1), ''), '</CustomizationOptionValuePrefix>')))"
+            # Element text and attribute values are XML: &amp; is & in the row.
+            - "let(friendlyName=xmldecode(friendlyName), solDescription=xmldecode(solDescription), pubName=xmldecode(pubName))"
+            - "let(botFiles=filter(entries, 'startswith(x.name, ''bots/'') and endswith(x.name, ''/bot.xml'')'))"
+            # Creating agents needs prvCreatebot even for users who may import other customizations.
+            - validate: "canCustomize or count(botFiles) eq 0"
+              status: 403
+              code: "0x80040220"
+              message: "${concat('Principal user (Id=', systemUserId, ', type=8, roleCount=1, privilegeCount=12, accessMode=0), is missing prvCreatebot privilege (Id=', guid('privilege', 'prvCreatebot'), ') for entity ''bot''. context.Caller=', systemUserId, '. Consider adding missing privilege to one of the principal (user/team) roles for the request to succeed.')}"
+            # ---- publisher and solution
+            - "let(publisher=iif(pubUnique eq null, null, first(filterby(query('/publishers'), 'uniquename', pubUnique))))"
+            - if: "publisher eq null and pubUnique ne null"
+              then:
+                - "create(in='/publishers', value=object('publisherid', guid('publisher', orgHost, pubUnique), 'uniquename', pubUnique, 'friendlyname', coalesce(pubName, pubUnique), 'customizationprefix', pubPrefix, 'customizationoptionvalueprefix', iif(pubOption eq null, null, int(pubOption))), as='publisher')"
+            - "let(solution=first(filterby(query('/solutions'), 'uniquename', uniqueName)))"
+            - if: "solution eq null"
+              then:
+                - "create(in='/solutions', value=object('solutionid', guid('solution', orgHost, uniqueName), 'uniquename', uniqueName, 'friendlyname', coalesce(friendlyName, uniqueName), 'version', solVersion, 'description', solDescription, 'ismanaged', isManaged, '_publisherid_value', publisher.publisherid), as='solution')"
+              else:
+                - "update(entity=solution, set=object('friendlyname', coalesce(friendlyName, uniqueName), 'version', solVersion, 'description', solDescription, 'modifiedon', now(), 'versionnumber', coalesce(solution.versionnumber, 1) add 1))"
+            # ---- custom connectors (customizations.xml <Connector> + Connector/{name}_openapidefinition.json)
+            - foreach: "skipitems(split(concat('#', custXml), '<Connector>'), 1)"
+              as: cb
+              do:
+                - "let(cname=first(split(coalesce(at(split(concat('#', cb), '<name>'), 1), ''), '</name>')))"
+                - "let(cid=tolower(coalesce(first(split(coalesce(at(split(concat('#', cb), '<connectorid>'), 1), ''), '</connectorid>')), newid())))"
+                - "let(cdisplay=first(split(coalesce(at(split(concat('#', cb), '<displayname>'), 1), ''), '</displayname>')), cdesc=first(split(coalesce(at(split(concat('#', cb), '<description>'), 1), ''), '</description>')), ccolor=first(split(coalesce(at(split(concat('#', cb), '<iconbrandcolor>'), 1), ''), '</iconbrandcolor>')), ctype=first(split(coalesce(at(split(concat('#', cb), '<connectortype>'), 1), ''), '</connectortype>')))"
+                - "let(definition=first(filterby(entries, 'name', concat('Connector/', cname, '_openapidefinition.json'))).text, parameters=first(filterby(entries, 'name', concat('Connector/', cname, '_connectionparameters.json'))).text, policies=first(filterby(entries, 'name', concat('Connector/', cname, '_policytemplateinstances.json'))).text)"
+                - "let(cdisplay=xmldecode(cdisplay), cdesc=xmldecode(cdesc))"
+                - "let(iconPart=first(filterby(entries, 'name', concat('Connector/', cname, '_iconblob.Png'))))"
+                - "let(icon=iif(iconPart eq null, null, coalesce(iconPart.base64, base64(coalesce(iconPart.text, '')))))"
+                - "let(existingConnector=first(filterby(query('/connectors'), 'name', cname)))"
+                - "let(apiName=coalesce(existingConnector.connectorinternalid, concat('shared_', replace(tolower(cname), '_', '-'), '-5f', substring(hash(orgHost, cname), 0, 16))))"
+                - if: "existingConnector eq null"
+                  then:
+                    - "create(in='/connectors', value=object('connectorid', cid, 'name', cname, 'displayname', cdisplay, 'description', cdesc, 'iconbrandcolor', ccolor, 'connectortype', iif(ctype eq null, 1, int(coalesce(ctype, '0'))), 'connectorinternalid', apiName, 'openapidefinition', definition, 'connectionparameters', parameters, 'policytemplateinstances', policies, '_iconblob', icon), as='connectorRow')"
+                  else:
+                    - "update(entity=existingConnector, set=object('displayname', cdisplay, 'description', cdesc, 'openapidefinition', definition, 'connectionparameters', parameters, 'policytemplateinstances', policies, '_iconblob', coalesce(icon, existingConnector._iconblob), 'modifiedon', now(), 'versionnumber', coalesce(existingConnector.versionnumber, 1) add 1), as='connectorRow')"
+                - "let(memberId=first(filterby(query('/connectors'), 'name', cname)).connectorid, memberType=settings.dataverse.componentTypes.connector) | run(dvSolutionMember)"
+                - "let(runtimeName=substring(apiName, 7), locName=env.location)"
+                - "let(paApi=get(concat('powerapps:/providers/Microsoft.PowerApps/apis/', apiName)))"
+                - if: "paApi eq null"
+                  then:
+                    - >-
+                      create(in='powerapps:/providers/Microsoft.PowerApps/apis', value=object(
+                        'name', apiName, 'id', concat('/providers/Microsoft.PowerApps/apis/', apiName), 'type', 'Microsoft.PowerApps/apis',
+                        'properties', object('displayName', coalesce(cdisplay, cname), 'iconUri', concat('https://connectoricons-prod.azureedge.net/u/', runtimeName, '/icon.png'),
+                          'iconBrandColor', coalesce(ccolor, '#007ee5'), 'apiEnvironment', 'Shared', 'isCustomApi', true,
+                          'connectionParameters', iif(parameters eq null, object(), parsejson(parameters)),
+                          'runtimeUrls', array(concat('https://', locName, '-002.azure-apim.net/apim/', runtimeName)),
+                          'primaryRuntimeUrl', concat('https://', locName, '-002.azure-apim.net/apim/', runtimeName),
+                          'metadata', object('source', 'powerapps-user-defined', 'brandColor', coalesce(ccolor, '#007ee5'), 'useNewApimVersion', 'true', 'allowSharing', false),
+                          'capabilities', array('actions'), 'description', cdesc, 'tier', 'Premium', 'publisher', caller.name,
+                          'environment', object('id', concat('/providers/Microsoft.PowerApps/environments/', env.name), 'name', env.name),
+                          'createdTime', now('ms'), 'changedTime', now('ms')),
+                        '_env', env.name, '_openapi', definition, '_runtimeName', runtimeName, '_connectorId', cid))
+                    - "create(in='connectorRuntime:/apim', value=object('name', runtimeName, '_apiName', apiName))"
+                  else:
+                    - "update(at=concat('powerapps:/providers/Microsoft.PowerApps/apis/', apiName), set=object('_openapi', definition, 'properties', object('displayName', coalesce(cdisplay, cname), 'changedTime', now('ms'))))"
+            # ---- connection references (customizations.xml); custom connector references get the environment's api id
+            - foreach: "skipitems(split(concat('#', custXml), '<connectionreference connectionreferencelogicalname=\"'), 1)"
+              as: rb
+              do:
+                - "let(logical=first(split(rb, '\"')))"
+                - "let(rdisplay=first(split(coalesce(at(split(concat('#', rb), '<connectionreferencedisplayname>'), 1), ''), '</connectionreferencedisplayname>')), rconnector=first(split(coalesce(at(split(concat('#', rb), '<connectorid>'), 1), ''), '</connectorid>')))"
+                - "let(customId=iif(contains(rb, '<customconnectorid>'), tolower(coalesce(first(split(coalesce(at(split(concat('#', coalesce(at(split(concat('#', rb), '<customconnectorid>'), 1), '')), '<connectorid>'), 1), ''), '</connectorid>')), '')), ''))"
+                - "let(customConnector=first(filterby(query('/connectors'), 'connectorid', customId)))"
+                - "let(connectorRef=iif(customConnector eq null, rconnector, concat('/providers/Microsoft.PowerApps/apis/', customConnector.connectorinternalid)))"
+                - "let(rdisplay=xmldecode(rdisplay))"
+                - "let(existingRef=first(filterby(query('/connectionreferences'), 'connectionreferencelogicalname', logical)))"
+                - if: "existingRef eq null"
+                  then:
+                    - "create(in='/connectionreferences', value=object('connectionreferenceid', newid(), 'connectionreferencelogicalname', logical, 'connectionreferencedisplayname', coalesce(rdisplay, logical), 'connectorid', connectorRef, 'connectionid', null, '_customconnectorid_value', customConnector.connectorid))"
+                  else:
+                    - "update(entity=existingRef, set=object('connectionreferencedisplayname', coalesce(rdisplay, logical), 'connectorid', connectorRef, '_customconnectorid_value', customConnector.connectorid, 'modifiedon', now(), 'versionnumber', coalesce(existingRef.versionnumber, 1) add 1))"
+                - "let(memberId=first(filterby(query('/connectionreferences'), 'connectionreferencelogicalname', logical)).connectionreferenceid, memberType=settings.dataverse.componentTypes.connectionreference) | run(dvSolutionMember)"
+            # ---- agents (bots/{schema}/bot.xml + configuration.json)
+            - "let(importedBots=array())"
+            - foreach: "botFiles"
+              as: bf
+              do:
+                - "let(schema=at(split(bf.name, '/'), 1), bx=coalesce(bf.text, ''))"
+                - "let(bname=first(split(coalesce(at(split(concat('#', bx), '<name>'), 1), ''), '</name>')), blang=first(split(coalesce(at(split(concat('#', bx), '<language>'), 1), ''), '</language>')), btemplate=first(split(coalesce(at(split(concat('#', bx), '<template>'), 1), ''), '</template>')), bauth=first(split(coalesce(at(split(concat('#', bx), '<authenticationmode>'), 1), ''), '</authenticationmode>')), btrigger=first(split(coalesce(at(split(concat('#', bx), '<authenticationtrigger>'), 1), ''), '</authenticationtrigger>')), bruntime=first(split(coalesce(at(split(concat('#', bx), '<runtimeprovider>'), 1), ''), '</runtimeprovider>')))"
+                - "let(config=first(filterby(entries, 'name', concat('bots/', schema, '/configuration.json'))).text)"
+                - "let(bcustomizable=first(split(coalesce(at(split(concat('#', bx), '<iscustomizable>'), 1), ''), '</iscustomizable>')), baccess=first(split(coalesce(at(split(concat('#', bx), '<accesscontrolpolicy>'), 1), ''), '</accesscontrolpolicy>')))"
+                - "let(bname=xmldecode(bname))"
+                # Columns the simulator does not serve but an export of the agent carries (bot.xml).
+                - "let(bicon=first(split(coalesce(at(split(concat('#', bx), '<iconbase64>'), 1), ''), '</iconbase64>')), blifecycle=first(split(coalesce(at(split(concat('#', bx), '<agentlifecycle>'), 1), ''), '</agentlifecycle>')), btimezone=first(split(coalesce(at(split(concat('#', bx), '<timezoneruleversionnumber>'), 1), ''), '</timezoneruleversionnumber>')))"
+                - "let(existingBot=first(filterby(query('/bots'), 'schemaname', schema)))"
+                - if: "existingBot eq null"
+                  then:
+                    - "create(in='/bots', value=object('botid', newid(), 'schemaname', schema, 'name', coalesce(bname, schema), 'language', iif(blang eq null, 1033, int(coalesce(blang, '0'))), 'template', btemplate, 'authenticationmode', iif(bauth eq null, null, int(coalesce(bauth, '0'))), 'authenticationtrigger', iif(btrigger eq null, null, int(coalesce(btrigger, '0'))), 'runtimeprovider', iif(bruntime eq null, null, int(coalesce(bruntime, '0'))), 'accesscontrolpolicy', iif(baccess eq null, null, int(coalesce(baccess, '0'))), '_iscustomizable', bcustomizable ne '0', 'configuration', config, 'synchronizationstatus', null, 'publishedon', null, '_iconbase64', bicon, '_agentlifecycle', blifecycle, '_timezoneruleversionnumber', btimezone))"
+                  else:
+                    - "update(entity=existingBot, set=object('name', coalesce(bname, schema), 'configuration', config, 'accesscontrolpolicy', iif(baccess eq null, existingBot.accesscontrolpolicy, int(coalesce(baccess, '0'))), '_iscustomizable', bcustomizable ne '0', '_iconbase64', coalesce(bicon, existingBot._iconbase64), '_agentlifecycle', coalesce(blifecycle, existingBot._agentlifecycle), '_timezoneruleversionnumber', coalesce(btimezone, existingBot._timezoneruleversionnumber), '_modifiedby_value', systemUserId, 'modifiedon', now(), 'versionnumber', coalesce(existingBot.versionnumber, 1) add 1))"
+                - "let(memberId=first(filterby(query('/bots'), 'schemaname', schema)).botid, memberType=settings.dataverse.componentTypes.bot) | run(dvSolutionMember)"
+                - "assign(importedBots=append(importedBots, schema))"
+            # ---- agent components (botcomponents/{schema}/botcomponent.xml + data)
+            - foreach: "filter(entries, 'startswith(x.name, ''botcomponents/'') and endswith(x.name, ''/botcomponent.xml'')')"
+              as: cf
+              do:
+                - "let(cschema=at(split(cf.name, '/'), 1), cx=coalesce(cf.text, ''))"
+                - "let(parentSchema=first(split(coalesce(at(split(concat('#', coalesce(at(split(concat('#', cx), '<parentbotid>'), 1), '')), '<schemaname>'), 1), ''), '</schemaname>')))"
+                - "let(parentBot=first(filterby(query('/bots'), 'schemaname', parentSchema)))"
+                - "let(cname=first(split(coalesce(at(split(concat('#', cx), '<name>'), 1), ''), '</name>')), ctype=first(split(coalesce(at(split(concat('#', cx), '<componenttype>'), 1), ''), '</componenttype>')))"
+                - "let(cdata=first(filterby(entries, 'name', concat('botcomponents/', cschema, '/data'))).text)"
+                - "let(cdesc=first(split(coalesce(at(split(concat('#', cx), '<description>'), 1), ''), '</description>')), ccustomizable=first(split(coalesce(at(split(concat('#', cx), '<iscustomizable>'), 1), ''), '</iscustomizable>')), cstate=first(split(coalesce(at(split(concat('#', cx), '<statecode>'), 1), ''), '</statecode>')), cstatus=first(split(coalesce(at(split(concat('#', cx), '<statuscode>'), 1), ''), '</statuscode>')))"
+                - "let(cname=xmldecode(cname), cdesc=xmldecode(cdesc))"
+                - "let(existingComponent=first(filterby(query('/botcomponents'), 'schemaname', cschema)))"
+                - if: "existingComponent eq null"
+                  then:
+                    - "create(in='/botcomponents', value=object('botcomponentid', newid(), 'schemaname', cschema, 'name', coalesce(cname, cschema), 'description', cdesc, 'componenttype', iif(ctype eq null, null, int(coalesce(ctype, '0'))), 'statecode', iif(cstate eq null, 0, int(coalesce(cstate, '0'))), 'statuscode', iif(cstatus eq null, 1, int(coalesce(cstatus, '0'))), '_iscustomizable', ccustomizable ne '0', 'data', cdata, '_parentbotid_value', parentBot.botid))"
+                  else:
+                    - "update(entity=existingComponent, set=object('name', coalesce(cname, cschema), 'description', cdesc, 'data', cdata, '_parentbotid_value', coalesce(parentBot.botid, existingComponent._parentbotid_value), '_modifiedby_value', systemUserId, 'modifiedon', now(), 'versionnumber', coalesce(existingComponent.versionnumber, 1) add 1))"
+            # ---- cloud flows (customizations.xml <Workflows><Workflow WorkflowId="{id}" Name="…"> + the JsonFileName part):
+            # category 5 (modern flow) rows with the flow definition in clientdata. A flow whose connection references
+            # have no connection yet is imported turned off (statecode 0), like Power Automate does
+            # (learn.microsoft.com/power-apps/maker/data-platform/create-connection-reference); the installer binds the
+            # references and turns it on afterwards (live-validator.mjs:846).
+            - foreach: "skipitems(split(concat('#', custXml), '<Workflow WorkflowId=\"'), 1)"
+              as: wb
+              do:
+                - "let(wfId=tolower(replace(replace(first(split(wb, '\"')), '{', ''), '}', '')))"
+                - "let(wfName=first(split(coalesce(at(split(concat('#', wb), 'Name=\"'), 1), ''), '\"')), wfFile=first(split(coalesce(at(split(concat('#', wb), '<JsonFileName>'), 1), ''), '</JsonFileName>')))"
+                - "let(wfPart=iif(startswith(coalesce(wfFile, ''), '/'), substring(coalesce(wfFile, '/'), 1), wfFile))"
+                - "let(wfJson=coalesce(first(filterby(entries, 'name', coalesce(wfPart, ''))).text, ''))"
+                - "let(wfCategory=first(split(coalesce(at(split(concat('#', wb), '<Category>'), 1), ''), '</Category>')), wfType=first(split(coalesce(at(split(concat('#', wb), '<Type>'), 1), ''), '</Type>')), wfState=first(split(coalesce(at(split(concat('#', wb), '<StateCode>'), 1), ''), '</StateCode>')), wfPrimary=first(split(coalesce(at(split(concat('#', wb), '<PrimaryEntity>'), 1), ''), '</PrimaryEntity>')))"
+                - "let(wfRefs=iif(wfJson eq '', object(), coalesce(parsejson(iif(wfJson eq '', '{}', wfJson)).properties.connectionReferences, object())))"
+                # (coalesce() skips empty strings, so test the lookup for null instead of coalescing to '')
+                - "let(unbound=filter(keys(wfRefs), 'first(filterby(query(''/connectionreferences''), ''connectionreferencelogicalname'', prop(wfRefs, x).connection.connectionReferenceLogicalName)).connectionid eq null'))"
+                - "let(wfOn=wfState eq '1' and count(unbound) eq 0)"
+                - "let(wfName=xmldecode(wfName))"
+                - "let(existingFlow=get(concat('/workflows/', wfId)))"
+                - if: "existingFlow eq null"
+                  then:
+                    - "create(in='/workflows', value=object('workflowid', wfId, 'name', coalesce(wfName, 'Flow'), 'category', iif(wfCategory eq null, 5, int(coalesce(wfCategory, '0'))), 'type', iif(wfType eq null, 1, int(coalesce(wfType, '0'))), 'primaryentity', coalesce(wfPrimary, 'none'), 'clientdata', wfJson, 'statecode', iif(wfOn, 1, 0), 'statuscode', iif(wfOn, 2, 1), 'ismanaged', isManaged, '_iscustomizable', true, '_solutionid', solution.solutionid))"
+                  else:
+                    - "update(entity=existingFlow, set=object('name', coalesce(wfName, existingFlow.name), 'clientdata', wfJson, 'statecode', iif(wfOn, 1, 0), 'statuscode', iif(wfOn, 2, 1), '_modifiedby_value', systemUserId, 'modifiedon', now(), 'versionnumber', coalesce(existingFlow.versionnumber, 1) add 1))"
+                - "let(memberId=wfId, memberType=settings.dataverse.componentTypes.workflow) | run(dvSolutionMember)"
+            # ---- N:N botcomponent_connectionreference (Assets/botcomponent_connectionreferenceset.xml): the connection
+            # reference an agent tool calls through.
+            - "let(crSet=coalesce(first(filterby(entries, 'name', 'Assets/botcomponent_connectionreferenceset.xml')).text, ''))"
+            - foreach: "skipitems(split(concat('#', crSet), '<botcomponent_connectionreference botcomponentid.schemaname=\"'), 1)"
+              as: lb
+              do:
+                - "let(linkSchema=xmldecode(first(split(lb, '\"'))), linkRef=xmldecode(first(split(coalesce(at(split(concat('#', lb), 'connectionreferenceid.connectionreferencelogicalname=\"'), 1), ''), '\"'))))"
+                - "let(linkComponent=first(filterby(query('/botcomponents'), 'schemaname', linkSchema)))"
+                - if: "linkComponent ne null and linkRef ne null and linkRef ne '' and not(contains(coalesce(linkComponent._connectionReferences, array()), linkRef))"
+                  then: "update(entity=linkComponent, set=object('_connectionReferences', append(coalesce(linkComponent._connectionReferences, array()), linkRef)))"
+            # ---- N:N botcomponent_workflow (Assets/botcomponent_workflowset.xml): an agent action that runs a flow.
+            - "let(wfSet=coalesce(first(filterby(entries, 'name', 'Assets/botcomponent_workflowset.xml')).text, ''))"
+            - foreach: "skipitems(split(concat('#', wfSet), '<botcomponent_workflow botcomponentid.schemaname=\"'), 1)"
+              as: lb
+              do:
+                - "let(linkSchema=first(split(lb, '\"')), linkFlow=tolower(replace(replace(first(split(coalesce(at(split(concat('#', lb), 'workflowid.workflowid=\"'), 1), ''), '\"')), '{', ''), '}', '')))"
+                - "let(linkComponent=first(filterby(query('/botcomponents'), 'schemaname', linkSchema)))"
+                - if: "linkComponent ne null and get(concat('/workflows/', linkFlow)) ne null and not(contains(coalesce(linkComponent._workflowIds, array()), linkFlow))"
+                  then: "update(entity=linkComponent, set=object('_workflowIds', append(coalesce(linkComponent._workflowIds, array()), linkFlow)))"
+            # ---- environment variables (environmentvariabledefinitions/{schema}/environmentvariabledefinition.xml)
+            - foreach: "filter(entries, 'startswith(x.name, ''environmentvariabledefinitions/'') and endswith(x.name, ''/environmentvariabledefinition.xml'')')"
+              as: ev
+              do:
+                - "let(evSchema=at(split(ev.name, '/'), 1), evx=coalesce(ev.text, ''))"
+                - "let(evDefault=first(split(coalesce(at(split(concat('#', evx), '<defaultvalue>'), 1), ''), '</defaultvalue>')), evType=first(split(coalesce(at(split(concat('#', evx), '<type>'), 1), ''), '</type>')), evDisplay=first(split(coalesce(at(split(concat('#', evx), '<label description=\"'), 1), ''), '\"')))"
+                - "let(existingVar=first(filterby(query('/environmentvariabledefinitions'), 'schemaname', evSchema)))"
+                - if: "existingVar eq null"
+                  then: "create(in='/environmentvariabledefinitions', value=object('environmentvariabledefinitionid', guid('envvar', orgHost, evSchema), 'schemaname', evSchema, 'displayname', coalesce(evDisplay, evSchema), 'defaultvalue', evDefault, 'type', iif(evType eq null, 100000000, int(coalesce(evType, '0')))))"
+                  else: "update(entity=existingVar, set=object('displayname', coalesce(evDisplay, evSchema), 'defaultvalue', evDefault, 'modifiedon', now()))"
+            # ---- the import job record, then publish the imported agents (the import auto-publishes)
+            - "create(in='/importjobs', value=object('importjobid', tolower(coalesce(body.ImportJobId, newid())), 'solutionname', uniqueName, 'progress', 100, 'startedon', now(), 'completedon', now(), 'name', 'Customizations', '_solutionid', solution.solutionid))"
+            - foreach: "importedBots"
+              as: s
+              do:
+                - "let(bot=first(filterby(query('/bots'), 'schemaname', s)))"
+                - run: dvPublishBot
+
+seed:
+  # Dataverse (Dynamics CRM) first-party principal: every organization URL is its own resource (wildcard names).
+  - >-
+    create(in='/servicePrincipals', value=object('id', 'f2c1b0a3-0000-4000-8000-0000000000b3', 'appId', '00000007-0000-0000-c000-000000000000',
+      'displayName', 'Dataverse', 'appOwnerOrganizationId', 'f8cdef31-a31e-4b4a-93e4-5f571e91255a',
+      'servicePrincipalNames', array('00000007-0000-0000-c000-000000000000', 'Microsoft.CRM',
+        'https://*.crm.dynamics.com', 'https://*.crm2.dynamics.com', 'https://*.crm3.dynamics.com', 'https://*.crm4.dynamics.com',
+        'https://*.crm5.dynamics.com', 'https://*.crm6.dynamics.com', 'https://*.crm7.dynamics.com', 'https://*.crm8.dynamics.com',
+        'https://*.crm9.dynamics.com', 'https://*.crm11.dynamics.com', 'https://*.crm12.dynamics.com', 'https://*.crm14.dynamics.com',
+        'https://*.crm15.dynamics.com', 'https://*.crm16.dynamics.com', 'https://*.crm17.dynamics.com', 'https://*.crm19.dynamics.com',
+        'https://*.crm20.dynamics.com', 'https://*.crm21.dynamics.com'),
+      'oauth2PermissionScopes', array(object('id', guid('dataverse', 'user_impersonation'), 'value', 'user_impersonation', 'type', 'User', 'isEnabled', true, 'adminConsentDisplayName', 'Access Common Data Service as organization users'))))

@@ -1,0 +1,268 @@
+# Microsoft Work IQ (https://workiq.svc.cloud.microsoft): one host, three protocols.
+#   /mcp    Model Context Protocol server "workiq-remote" (tools below; JSON-RPC over Streamable HTTP)
+#   /a2a/   Agent2Agent JSON-RPC (SendMessage / message/send) + /.well-known/agent-card.json
+#   /rest   REST conversations: POST /rest/conversations, /rest/conversations/{id}/chat, …/chatOverStream
+# Delegated (user) tokens only; audience api://workiq.svc.cloud.microsoft, scope WorkIQAgent.Ask.
+# Tool calls reach Microsoft Graph on behalf of the user with `obo.scopes`; mutations need
+# settings.workiq.allowMutations (tenant policy blocks them by default). iif() evaluates both branches, so optional
+# jsonBody arguments are parsed through coalesce().
+programs:
+  requireMutationsAllowed:
+    - validate: "settings.workiq.allowMutations eq true"
+      status: 403
+      code: MutationBlocked
+      message: "Write operations through Work IQ are disabled by your organization's policy."
+
+  # `url` (Graph-relative or absolute) → absolute Microsoft Graph URL.
+  graphUrl:
+    - "let(graphTarget=iif(startswith(url, 'https://'), url, concat('https://graph.microsoft.com/v1.0', iif(startswith(url, '/'), '', '/'), url)))"
+
+  # Work IQ chat turn shared by the MCP `ask` tool, A2A and REST: Copilot grounding over the user's data.
+  workiqAsk:
+    - "let(appClass='IPM.SkypeTeams.Message.Copilot.WorkIQ') | run(copilotChat)"
+
+services:
+  workiq-mcp:
+    protocol: mcp
+    hosts: [workiq.svc.cloud.microsoft]
+    basePath: mcp
+    audiences: ["api://workiq.svc.cloud.microsoft", "fdcc1f02-fc51-4226-8753-f668596af7f7"]
+    scopesSupported: ["api://workiq.svc.cloud.microsoft/WorkIQAgent.Ask"]
+    delegatedOnly: true
+    serverName: workiq-remote
+    serverVersion: 1.0.0
+    instructions: "Work IQ gives access to the signed-in user's Microsoft 365 work data (mail, calendar, files, Teams, people) through Microsoft Graph paths. Use search_paths and get_schema to discover entities, fetch to read, and ask for grounded answers."
+    obo:
+      scopes: [User.Read, User.ReadBasic.All, Mail.ReadWrite, Mail.Send, Calendars.ReadWrite, Contacts.ReadWrite, Files.ReadWrite.All, Sites.ReadWrite.All, Chat.ReadWrite, ChannelMessage.Read.All, ChannelMessage.Send, Team.ReadBasic.All, Channel.ReadBasic.All, People.Read, Tasks.ReadWrite, Notes.ReadWrite, Presence.Read.All, OnlineMeetings.ReadWrite, OnlineMeetingTranscript.Read.All, ExternalItem.Read.All, Group.Read.All]
+    tools:
+      fetch:
+        description: "Read one or more Microsoft Graph entities or collections by URL (e.g. /me/messages?$top=5, /me/events/{id}). Supports OData query options ($select, $filter, $top, $skip, $orderby)."
+        annotations: { readOnlyHint: true }
+        inputSchema:
+          type: object
+          properties:
+            entityUrls: { type: array, items: { type: string }, description: "Graph-relative URLs, e.g. /me/messages" }
+            query: { type: string, description: "Optional natural-language intent (used for logging/ranking)." }
+            agentId: { type: string }
+          required: [entityUrls]
+        steps:
+          - "let(results=array())"
+          - foreach: "args.entityUrls"
+            as: url
+            do:
+              - "run(graphUrl)"
+              - request: { url: "${graphTarget}", failOnError: false }
+                as: r
+              - "assign(results=append(results, object('statusCode', r.status, 'data', r.body)))"
+          - "return(object('results', results))"
+
+      fetch_blob:
+        description: "Download binary content (e.g. /me/photo/$value, /me/drive/items/{id}/content) as base64."
+        annotations: { readOnlyHint: true }
+        inputSchema:
+          type: object
+          properties:
+            path: { type: string }
+            format: { type: string, enum: [base64, text] }
+          required: [path]
+        steps:
+          - "let(url=args.path) | run(graphUrl)"
+          - request: { url: "${graphTarget}", failOnError: false }
+            as: r
+          - "let(content=coalesce(r.text, ''))"
+          - "return(object('statusCode', r.status, 'contentType', coalesce(prop(r.headers, 'Content-Type'), 'application/octet-stream'), 'blobName', last(split(replace(replace(args.path, ':/content', ''), '/$value', ''), '/')), 'sizeBytes', length(content), 'base64Content', iif(args.format eq 'text', null, base64(content)), 'textContent', iif(args.format eq 'text', content, null)))"
+
+      create_entity:
+        description: "Create an entity under a Graph collection URL (e.g. /me/events, /me/todo/lists/{id}/tasks). jsonBody is a JSON string."
+        annotations: { destructiveHint: false }
+        inputSchema:
+          type: object
+          properties:
+            parentUrl: { type: string }
+            jsonBody: { type: string }
+          required: [parentUrl, jsonBody]
+        steps:
+          - run: requireMutationsAllowed
+          - "let(url=args.parentUrl) | run(graphUrl)"
+          - request: { method: POST, url: "${graphTarget}", body: "${parsejson(args.jsonBody)}", failOnError: false }
+            as: r
+          - "return(object('statusCode', r.status, 'data', r.body))"
+
+      update_entity:
+        description: "Update (PATCH) a Graph entity. jsonBody is a JSON string with the changed properties."
+        inputSchema:
+          type: object
+          properties:
+            entityUrl: { type: string }
+            jsonBody: { type: string }
+          required: [entityUrl, jsonBody]
+        steps:
+          - run: requireMutationsAllowed
+          - "let(url=args.entityUrl) | run(graphUrl)"
+          - request: { method: PATCH, url: "${graphTarget}", body: "${parsejson(args.jsonBody)}", failOnError: false }
+            as: r
+          - "return(object('statusCode', r.status, 'data', r.body))"
+
+      delete_entity:
+        description: "Delete a Graph entity by URL."
+        annotations: { destructiveHint: true }
+        inputSchema:
+          type: object
+          properties:
+            entityUrl: { type: string }
+          required: [entityUrl]
+        steps:
+          - run: requireMutationsAllowed
+          - "let(url=args.entityUrl) | run(graphUrl)"
+          - request: { method: DELETE, url: "${graphTarget}", failOnError: false }
+            as: r
+          - "return(object('statusCode', r.status))"
+
+      do_action:
+        description: "Invoke a Graph action (POST), e.g. /me/sendMail, /me/events/{id}/accept."
+        inputSchema:
+          type: object
+          properties:
+            actionUrl: { type: string }
+            jsonBody: { type: string }
+          required: [actionUrl]
+        steps:
+          - run: requireMutationsAllowed
+          - "let(url=args.actionUrl) | run(graphUrl)"
+          - request: { method: POST, url: "${graphTarget}", body: "${iif(args.jsonBody eq null, object(), parsejson(coalesce(args.jsonBody, '{}')))}", failOnError: false }
+            as: r
+          - "return(object('statusCode', r.status, 'data', r.body))"
+
+      call_function:
+        description: "Invoke a Graph function (GET with parameters), e.g. /me/calendarView?startdatetime=…&enddatetime=…"
+        annotations: { readOnlyHint: true }
+        inputSchema:
+          type: object
+          properties:
+            functionUrl: { type: string }
+            jsonBody: { type: string }
+          required: [functionUrl]
+        steps:
+          - "let(url=args.functionUrl) | run(graphUrl)"
+          # GET for functions with inline parameters; POST when a JSON body is supplied (the request step's method is literal).
+          - if: "args.jsonBody eq null"
+            then:
+              - request: { url: "${graphTarget}", failOnError: false }
+                as: r
+              - "return(object('statusCode', r.status, 'data', r.body))"
+          - request: { method: POST, url: "${graphTarget}", body: "${parsejson(args.jsonBody)}", failOnError: false }
+            as: r
+          - "return(object('statusCode', r.status, 'data', r.body))"
+
+      ask:
+        description: "Ask Microsoft 365 Copilot a question grounded in the user's work data. Returns the answer and a conversationId for follow-ups."
+        annotations: { readOnlyHint: true }
+        inputSchema:
+          type: object
+          properties:
+            question: { type: string }
+            agentId: { type: string }
+            fileUrls: { type: array, items: { type: string } }
+            conversationId: { type: string }
+            timeZone: { type: string }
+          required: [question]
+        steps:
+          - "let(prompt=args.question, conversationId=coalesce(args.conversationId, newid('guid'))) | run(workiqAsk)"
+          - "return(object('response', reply.text, 'conversationId', conversationId, 'attributions', attributions))"
+
+      retrieve:
+        description: "Retrieve grounding snippets from the user's data. capabilities: People, Meetings, OneDriveAndSharePoint, Email, TeamsMessages, GraphConnectors."
+        annotations: { readOnlyHint: true }
+        inputSchema:
+          type: object
+          properties:
+            query: { type: string }
+            strategy: { type: string, enum: [grounding, copilot] }
+            capabilities: { type: array, items: { type: object, properties: { name: { type: string } } } }
+          required: [query]
+        steps:
+          - "let(names=iif(count(coalesce(args.capabilities, array())) eq 0, array('People', 'Meetings', 'OneDriveAndSharePoint', 'Email', 'TeamsMessages', 'GraphConnectors'), select(args.capabilities, 'name')))"
+          - "let(types=flatten(iif(contains(names, 'People'), array('person'), array()), iif(contains(names, 'Meetings'), array('event'), array()), iif(contains(names, 'OneDriveAndSharePoint'), array('driveItem'), array()), iif(contains(names, 'Email'), array('message'), array()), iif(contains(names, 'TeamsMessages'), array('chatMessage'), array()), iif(contains(names, 'GraphConnectors'), array('externalItem'), array())))"
+          - "let(q=args.query) | run(searchPool)"
+          - "let(ranked=rank(pool, args.query, array('subject^3', 'name^3', 'displayName^3', 'body', '_content', 'content.value', 'jobTitle'), 15))"
+          - "return(object('results', mapitems(ranked, 'object(''type'', x._kind, ''id'', x.id, ''title'', coalesce(x.subject, x.name, x.displayName, x.id), ''url'', coalesce(x.webUrl, x.webLink, null), ''snippet'', coalesce(first(select(extracts(x, args.query, array(''subject'', ''name'', ''body'', ''_content'', ''content.value''), 1), ''text'')), preview(x.body), ''''), ''relevanceScore'', x._score)')))"
+
+      get_schema:
+        description: "Describe the entity type behind a Graph path (properties, types, read-only/required flags)."
+        annotations: { readOnlyHint: true }
+        inputSchema:
+          type: object
+          properties:
+            path: { type: string }
+            operationIds: { type: array, items: { type: string } }
+            operationType: { type: string, enum: [fetch, create, update] }
+            format: { type: string }
+          required: [path]
+        steps:
+          - "let(schema=schemaof(args.path))"
+          - validate: "schema ne null"
+            status: 404
+            code: NotFound
+            message: "No entity type is defined for that path."
+          - "return(merge(schema, object('operationType', coalesce(args.operationType, 'fetch'))))"
+
+      search_paths:
+        description: "Find Microsoft Graph paths whose route contains the filter text (e.g. 'calendar', 'todo')."
+        annotations: { readOnlyHint: true }
+        inputSchema:
+          type: object
+          properties:
+            filter: { type: string }
+        steps: "return(object('paths', apipaths(coalesce(args.filter, ''))))"
+
+      list_agents:
+        description: "List the Copilot agents available to the user."
+        annotations: { readOnlyHint: true }
+        inputSchema: { type: object, properties: {} }
+        steps: "return(object('agents', mapitems(filter(query('/copilot/admin/catalog/packages'), 'x.isBlocked ne true and x.type ne ''connector'''), 'object(''id'', x.id, ''name'', x.displayName, ''description'', x.shortDescription, ''publisher'', x.publisher)')))"
+
+  workiq-a2a:
+    protocol: a2a
+    hosts: [workiq.svc.cloud.microsoft]
+    basePath: a2a
+    audiences: ["api://workiq.svc.cloud.microsoft", "fdcc1f02-fc51-4226-8753-f668596af7f7"]
+    delegatedOnly: true
+    obo:
+      scopes: [User.Read, Mail.Read, Calendars.Read, Files.Read.All, Sites.Read.All, Chat.Read, ChannelMessage.Read.All, People.Read, ExternalItem.Read.All, OnlineMeetingTranscript.Read.All]
+    agent:
+      card:
+        name: Work IQ
+        description: "Answers questions grounded in the user's Microsoft 365 work data (mail, meetings, files, chats, people)."
+        version: 1.0.0
+        provider: { organization: Microsoft, url: "https://www.microsoft.com" }
+        skills:
+          - id: workiq.ask
+            name: Ask Work IQ
+            description: "Grounded Q&A over the signed-in user's Microsoft 365 data."
+            tags: [m365, copilot, grounding]
+            examples: ["What did Adele send me about the budget?", "Summarize my meetings tomorrow."]
+      steps:
+        - "let(conversationId=contextId) | run(workiqAsk)"
+        - "return(object('text', reply.text, 'metadata', object('attributions', attributions, 'grounded', reply.grounded)))"
+
+  workiq-rest:
+    protocol: odata
+    hosts: [workiq.svc.cloud.microsoft]
+    basePath: rest
+    versions: [beta]
+    versionOptional: true
+    annotations: false
+    audiences: ["api://workiq.svc.cloud.microsoft", "fdcc1f02-fc51-4226-8753-f668596af7f7"]
+    resources:
+      conversations:
+        collection: copilotConversation
+        children:
+          chat:
+            action:
+              status: 200
+              steps: "let(appClassOverride='IPM.SkypeTeams.Message.Copilot.WorkIQ') | run(conversationTurn) | return(turn)"
+          chatOverStream:
+            action:
+              status: 200
+              steps: "let(appClassOverride='IPM.SkypeTeams.Message.Copilot.WorkIQ') | run(conversationTurn) | respond(status=200, contentType='text/event-stream', body=concat('event: message', '\n', 'data: ', tojson(turn), '\n\n'))"
+

@@ -1,0 +1,36 @@
+# Values the default gitleaks rules take for secrets that are not: each one is listed with what it is and where.
+# Everything else is scanned with the default rules (the local secret-guard pre-push hook reads this file).
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "unsigned test token (alg none, iss api.botframework.com) that the simulated Bot Connector must refuse: .tools/devproxy_e2e.py:274"
+regexes = ['''^eyJhbGciOiJub25lIn0\.eyJpc3MiOiJodHRwczovL2FwaS5ib3RmcmFtZXdvcmsuY29tIn0\.$''']
+
+[[allowlists]]
+description = "public, documented ID (Microsoft first-party app or Azure built-in role): packs/copilotstudio.yaml:227, packs/powerplatform.yaml:274, packs/powerplatform.yaml:482"
+regexes = ['''^8578e004\-a5c6\-46e7\-913e\-12f58912df43$''']
+
+[[allowlists]]
+description = "public, documented ID (Microsoft first-party app or Azure built-in role): packs/powerplatform.yaml:553"
+regexes = ['''^0e0bf3cc\-3078\-4fd4\-9ef3\-cb6dc0245b10$''']
+
+[[allowlists]]
+description = "public, documented ID (Microsoft first-party app or Azure built-in role): packs/powerapps.yaml:413, packs/powerapps.yaml:554"
+regexes = ['''^fe053c5f\-3692\-4f14\-aef2\-ee34fc081cae$''']
+
+[[allowlists]]
+description = "fake key of the secret-redaction tests: tests/GraphSimulator.Tests/Engine/SecretRedactionTests.cs:54"
+regexes = ['''^k\-0123456789abcdef$''']
+
+[[allowlists]]
+description = "fake key of the secret-redaction tests: tests/GraphSimulator.Tests/Engine/SecretRedactionTests.cs:103"
+regexes = ['''^cognitive\-key\-1$''']
+
+[[allowlists]]
+description = "public, documented ID (Microsoft first-party app or Azure built-in role): tests/e2e/features/azure.py:29"
+regexes = ['''^b86a8fe4\-44ce\-4948\-aee5\-eccb2c155cd7$''']
+
+[[allowlists]]
+description = "public, documented ID (Microsoft first-party app or Azure built-in role): tests/e2e/features/azure.py:30"
+regexes = ['''^4633458b\-17de\-408a\-b874\-0445c86b69e6$''']

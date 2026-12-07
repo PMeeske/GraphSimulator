@@ -1,0 +1,33 @@
+# Autonomous agents: any graph node can act on its own. An agent binds to the entities at `for:` (filtered by `where:`),
+# watches committed changes (`on:` created/updated/deleted/changed of a type, plus a filter), and runs its `steps:` AS
+# that entity with exactly the delegated `scopes:` declared — Entra Agent ID's "agent's user account" mode. `request`
+# steps go through the full Graph pipeline (permission checks, hooks), so everything an agent does is what a client
+# could do, and the change journal attributes it to the agent.
+#
+# Scope variables: self (the bound entity), item (the changed entity), before (its previous state), owner (the user
+# whose data changed), change { kind, type, key, actor, agent, hop, sequence }.
+# Triggers only see changes in the bound user's own data unless `mine: false`. A client change is hop 0; an agent
+# reacting at hop n acts at hop n+1, and nothing reacts at or beyond `maxHops` (default 3). Seed data never triggers.
+agents:
+  adele-mail:
+    description: Adele Vance acknowledges new mail in her inbox, replying as herself (not meeting requests, cancellations or responses).
+    for: /users
+    where: "item.mail eq 'adele@contoso.com'"
+    scopes: [User.Read, Mail.ReadWrite, Mail.Send]
+    on:
+      created: message
+      # Meeting messages (eventMessage: meetingRequest, meetingCancelled, meeting responses; see packs/graph/calendar.yaml)
+      # are answered through the calendar (accept/decline), never with a mail reply.
+      where: >-
+        item.isDraft eq false
+        and item.parentFolderId eq lookup(concat('/users/', self.id, '/mailFolders'), 'wellKnownName', 'inbox').id
+        and tolower(item.from.emailAddress.address) ne tolower(self.mail)
+        and startswith(coalesce(item.subject, ''), 'Automatic reply') eq false
+        and coalesce(item.meetingMessageType, 'none') eq 'none'
+    steps:
+      - request:
+          method: POST
+          path: "/users/${self.id}/messages/${item.id}/reply"
+          body:
+            comment: "${concat('<p>Hi ', coalesce(item.from.emailAddress.name, 'there'), ',</p><p>thanks for your message about &quot;', htmlencode(item.subject), '&quot;. I have it and will get back to you today.</p><p>', self.displayName, '</p>')}"
+        as: sent

@@ -1,0 +1,558 @@
+# Power Platform administration: the Business Application Platform (BAP) admin environments API, the Power Platform API
+# (environment provisioning, licensing billing policies) and the per-tenant licensing host the admin center uses for
+# pay-as-you-go meters. Each is its own service with its own token audience, like the real endpoints:
+#   https://api.bap.microsoft.com                        aud https://api.bap.microsoft.com/   (appId 0e0bf3cc-…)
+#   https://api.powerplatform.com                        aud https://api.powerplatform.com    (appId 8578e004-…)
+#   https://{tenant}.tenant.api.powerplatform.com        same audience as the Power Platform API
+# Environments live in the BAP store; provisioning through the Power Platform API creates them there (and registers
+# the environment with the Power Apps resource provider, packs/powerapps.yaml). Each environment with a database has
+# its own Dataverse organization (packs/dataverse.yaml) at linkedEnvironmentMetadata.instanceUrl.
+# Docs: learn.microsoft.com/rest/api/power-platform (environmentmanagement, licensing).
+
+settings:
+  powerplatform:
+    # Tenant administrators of Power Platform: a user whose token carries one of these Entra directory role template
+    # ids in `wids` (Global Administrator, Power Platform Administrator, Dynamics 365 Administrator; the same three as
+    # a client installer's admin role list and learn.microsoft.com/power-platform/admin/
+    # use-service-admin-role). They see every environment through the admin scope, own billing policies and are System
+    # Administrator in every Dataverse organization. The one admin test is the program `ppAdmin` (and its expression
+    # form in listWhere clauses, which cannot run programs).
+    adminRoleTemplateIds: ['62e90394-69f5-4237-9190-012177145e10', '11648597-926c-4cf3-9c36-bcebb0ba8dcc', '44367163-eba1-44c3-98af-f5787879f96a']
+    # Explicit override: object ids treated as administrators without a directory role (empty by default; Megan is a
+    # Global Administrator through the directory role seed).
+    admins: []
+    # MacroRegion: provisioning takes `macroRegion` (eu-efta, us, ...); Region: it takes `location` (europe, ...).
+    locationSelectionMode: MacroRegion
+    locations:
+      - { name: unitedstates, displayName: United States, code: NA, crm: crm, azureRegion: westus, macroRegion: us, isDefault: true }
+      - { name: europe, displayName: Europe, code: EMEA, crm: crm4, azureRegion: westeurope, macroRegion: eu-efta, isDefault: false }
+      - { name: switzerland, displayName: Switzerland, code: CHE, crm: crm17, azureRegion: switzerlandnorth, macroRegion: eu-efta, isDefault: false }
+      - { name: unitedkingdom, displayName: United Kingdom, code: GBR, crm: crm11, azureRegion: uksouth, macroRegion: uk, isDefault: false }
+      - { name: asia, displayName: Asia, code: APJ, crm: crm5, azureRegion: southeastasia, macroRegion: apac, isDefault: false }
+    macroRegions:
+      - { macroRegionId: us, displayName: United States, defaultLocation: unitedstates, dataResidencyNote: Data is stored in the United States. }
+      - { macroRegionId: eu-efta, displayName: EU & EFTA, defaultLocation: europe, dataResidencyNote: Data is stored in the European Union and the European Free Trade Association. }
+      - { macroRegionId: uk, displayName: United Kingdom, defaultLocation: unitedkingdom, dataResidencyNote: Data is stored in the United Kingdom. }
+      - { macroRegionId: apac, displayName: Asia Pacific, defaultLocation: asia, dataResidencyNote: Data is stored in Asia Pacific. }
+    skus: [Developer, Sandbox, Production, Trial, Teams, Default, Basic, Standard, Premium]
+
+types:
+  bapEnvironment:
+    open: true
+    key: name
+    updateResponse: entity
+
+  ppBillingPolicy:
+    open: true
+    key: id
+    properties:
+      id: string readOnly
+      name: string
+      location: string
+      status: string
+      billingInstrument: object
+      createdOn: string readOnly
+      createdBy: object
+      lastModifiedOn: string readOnly
+      lastModifiedBy: object
+      # Not in the documented BillingPolicyResponseModel, but observed: an installer that reads the meters back from
+      # this licensing GET (a client installer) converged on the live service after switching them on
+      # through the tenant host. Mirrors the tenant-host record, so both views always agree.
+      payGoEntitlements: { type: array, computed: "coalesce(get(concat('powerplatformTenant:/licensing/BillingPolicies/', item.id)).payGoEntitlements, array())" }
+
+  ppBillingPolicyEnvironment:
+    open: true
+    key: environmentId
+    properties:
+      billingPolicyId: string readOnly
+      environmentId: string readOnly
+
+  # The admin center's view of a billing policy on the tenant host (api-version=1): the pay-as-you-go entitlements.
+  # `environmentIds`/`linked` are the licensing API's links (computed), so both views always agree.
+  ppTenantBillingPolicy:
+    open: true
+    key: id
+    properties:
+      environmentIds: { type: array, computed: "select(query(concat('powerplatform:/licensing/billingPolicies/', item.id, '/environments')), 'environmentId')" }
+      linked: { type: array, computed: "select(query(concat('powerplatform:/licensing/billingPolicies/', item.id, '/environments')), 'environmentId')" }
+
+programs:
+  # `ppCaller`: anonymous calls get 401 (these APIs have no anonymous access even when settings.auth.requireToken is
+  # false); `isAdmin` = Power Platform administrator.
+  ppCaller:
+    - if: "header('Authorization') eq null and caller.isSystem eq true and caller.name eq null and caller.upn eq null"
+      then:
+        - respond:
+            status: 401
+            headers:
+              WWW-Authenticate: "Bearer authorization_uri=\"https://login.microsoftonline.com/common/oauth2/authorize\""
+            body:
+              error: { code: AuthenticationFailed, message: "Authentication failed. The 'Authorization' header is missing." }
+    - run: ppAdmin
+
+  # The one Power Platform administrator test (sets `isAdmin`): an internal caller, a token whose `wids` (Entra
+  # directory role template ids) include one of settings.powerplatform.adminRoleTemplateIds, or an object id listed in
+  # settings.powerplatform.admins. `caller.wids` is absent on older engines, hence the coalesce.
+  ppAdmin:
+    - >-
+      let(isAdmin=caller.isSystem eq true
+        or count(filter(coalesce(caller.wids, array()), 'contains(coalesce(settings.powerplatform.adminRoleTemplateIds, array()), tolower(tostring(x)))')) gt 0
+        or contains(coalesce(settings.powerplatform.admins, array()), caller.oid))
+
+  ppApiVersion:
+    - validate: "prop(params, 'api-version') ne null"
+      status: 400
+      code: MissingApiVersionParameter
+      message: "The api-version query parameter (?api-version=) is required for all requests."
+
+  # `bapPrincipal`: the caller as BAP/Power Platform reports a principal.
+  bapPrincipal:
+    - "let(me=get(concat('graph:/users/', caller.oid)))"
+    - "let(principal=object('id', caller.oid, 'displayName', coalesce(me.displayName, caller.name), 'email', coalesce(me.mail, caller.upn), 'type', iif(caller.isAppOnly eq true, 'ServicePrincipal', 'User'), 'tenantId', tenant.id, 'userPrincipalName', caller.upn))"
+
+  # Builds and stores a new environment (BAP), its Power Apps registration and its Dataverse organization URL.
+  # In: displayName, sku, loc (a settings.powerplatform.locations entry), withDatabase, language, currencyCode,
+  #     ownerId (usedBy or caller), principal, envId (optional).
+  ppCreateEnvironment:
+    - "let(envId=coalesce(envId, newid()))"
+    - "let(orgHost=iif(withDatabase, concat('org', substring(hash('dataverse-org', envId), 0, 8), '.', loc.crm, '.dynamics.com'), null))"
+    - "let(createdTime=now('ms'))"
+    - run: ppEnvironmentBody
+    - "create(in='bap:/providers/Microsoft.BusinessAppPlatform/scopes/admin/environments', value=envBody, as='environment')"
+    - "create(in='powerapps:/providers/Microsoft.PowerApps/environments', value=object('name', envId, 'id', concat('/providers/Microsoft.PowerApps/environments/', envId), 'type', 'Microsoft.PowerApps/environments', 'location', loc.name, 'properties', object('displayName', displayName, 'isDefault', coalesce(isDefault, false))))"
+
+  ppEnvironmentBody:
+    - >-
+      let(dataverse=iif(orgHost eq null, null, object(
+        'resourceId', guid('dataverse-org', envId),
+        'friendlyName', displayName,
+        'uniqueName', concat('unq', substring(replace(guid('dataverse-unique', envId), '-', ''), 0, 24)),
+        'domainName', first(split(orgHost, '.')),
+        'version', '9.2.26112.144',
+        'instanceUrl', concat('https://', orgHost, '/'),
+        'instanceApiUrl', concat('https://', first(split(orgHost, '.')), '.api.', loc.crm, '.dynamics.com'),
+        'baseLanguage', language,
+        'instanceState', 'Ready',
+        'createdTime', createdTime,
+        'platformSku', 'Standard')))
+    - >-
+      let(envBody=object(
+        'id', concat('/providers/Microsoft.BusinessAppPlatform/scopes/admin/environments/', envId),
+        'type', 'Microsoft.BusinessAppPlatform/scopes/environments',
+        'location', loc.name,
+        'name', envId,
+        'properties', object(
+          'tenantId', tenant.id,
+          'azureRegion', loc.azureRegion,
+          'displayName', displayName,
+          'createdTime', createdTime,
+          'createdBy', principal,
+          'lastModifiedTime', createdTime,
+          'provisioningState', 'Succeeded',
+          'creationType', 'User',
+          'environmentSku', sku,
+          'isDefault', coalesce(isDefault, false),
+          'clientUris', object('admin', concat('https://admin.powerplatform.microsoft.com/environments/environment/', envId, '/hub'), 'maker', concat('https://make.powerapps.com/environments/', envId, '/home')),
+          'runtimeEndpoints', object(
+            'microsoft.BusinessAppPlatform', concat('https://', loc.name, '.api.bap.microsoft.com'),
+            'microsoft.CommonDataModel', concat('https://', loc.name, '.api.cds.microsoft.com'),
+            'microsoft.PowerApps', concat('https://', loc.name, '.api.powerapps.com'),
+            'microsoft.Flow', concat('https://', loc.name, '.api.flow.microsoft.com'),
+            'microsoft.PowerVirtualAgents', concat('https://powervamg.', loc.name, '.gateway.prod.island.powerapps.com'),
+            'microsoft.ApiManagement', concat('https://management.', loc.name, '.azure-apihub.net')),
+          'databaseType', iif(orgHost eq null, 'None', 'CommonDataService'),
+          'linkedEnvironmentMetadata', dataverse,
+          'states', object('management', object('id', 'Ready'), 'runtime', object('id', 'Enabled')),
+          'updateCadence', object('id', 'Frequent'),
+          'protectionStatus', object('keyManagedBy', 'Microsoft'),
+          'connectedGroups', array(),
+          'lifecycleOperationsEnforcement', object('allowedOperations', array(), 'disallowedOperations', array())),
+        '_orgHost', orgHost,
+        '_ownerId', ownerId,
+        '_macroRegion', loc.macroRegion))
+
+
+services:
+  bap:
+    hosts: [api.bap.microsoft.com]
+    audiences: ['https://api.bap.microsoft.com/', '0e0bf3cc-3078-4fd4-9ef3-cb6dc0245b10']
+    # No token: the pack answers itself, with the challenge of the real service (see ppCaller).
+    requireToken: false
+    annotations: false
+    resources:
+      providers:
+        children:
+          Microsoft.BusinessAppPlatform:
+            children:
+              scopes:
+                children:
+                  admin:
+                    children:
+                      environments:
+                        collection: bapEnvironment
+                        keys: [name]
+                        notFound:
+                          code: EnvironmentNotFound
+                          message: "The environment '{key}' could not be found in the tenant."
+                        # Admin scope: Power Platform administrators only.
+                        guard:
+                          - run: ppCaller
+                          - run: ppApiVersion
+                          # $expand=properties.linkedEnvironmentMetadata selects BAP's expanded properties, which this
+                          # simulation always includes; it is not an OData navigation.
+                          - "ignoreQuery(expand)"
+                          - validate: "isAdmin"
+                            status: 403
+                            code: Forbidden
+                            message: "The caller does not have permission to perform the operation in the admin scope. Only tenant or Power Platform administrators can use the admin scope."
+                        deny: [POST, PATCH, PUT]
+                        hooks:
+                          # DELETE is asynchronous (202 Accepted). The environment, its Power Apps registration and its
+                          # Dataverse organization are removed; billing policy links to it are dropped.
+                          beforeDelete:
+                            - "let(envId=item.name)"
+                            - "delete(at=concat('powerapps:/providers/Microsoft.PowerApps/environments/', envId))"
+                            - foreach: "query('powerplatform:/licensing/billingPolicies')"
+                              as: policy
+                              do:
+                                - "delete(at=concat('powerplatform:/licensing/billingPolicies/', policy.id, '/environments/', envId))"
+                          afterDelete:
+                            - respond:
+                                status: 202
+                                headers:
+                                  Location: "${concat('https://api.bap.microsoft.com/providers/Microsoft.BusinessAppPlatform/scopes/admin/environments/', envId, '?api-version=2021-04-01')}"
+              # The user scope: environments the caller can use (all for admins; the default environment for everyone;
+              # environments the caller created or is the developer of).
+              environments:
+                view:
+                  type: bapEnvironment
+                  source: scopes/admin/environments
+                keys: [name]
+                listWhere: >-
+                  caller.isSystem eq true
+                  or count(filter(coalesce(caller.wids, array()), 'contains(coalesce(settings.powerplatform.adminRoleTemplateIds, array()), tolower(tostring(x)))')) gt 0
+                  or contains(coalesce(settings.powerplatform.admins, array()), caller.oid)
+                  or item.properties.isDefault eq true or item._ownerId eq caller.oid
+                notFound:
+                  code: EnvironmentNotFound
+                  message: "The environment '{key}' could not be found."
+                deny: [POST, PATCH, PUT, DELETE]
+                guard:
+                  - run: ppCaller
+                  - run: ppApiVersion
+                  - "ignoreQuery(expand)"
+                  # The addressed environment (route.environments; `item` is only bound in hooks and actions).
+                  - if: "route.environments ne null"
+                    then:
+                      - validate: "isAdmin or route.environments.properties.isDefault eq true or route.environments._ownerId eq caller.oid"
+                        status: 403
+                        code: Forbidden
+                        message: "The caller does not have permission to access this environment."
+                children:
+                  # Adds a Dataverse database to an environment that has none (POST …/environments/{id}/provisionInstance).
+                  provisionInstance:
+                    action:
+                      status: 202
+                      steps:
+                        - validate: "item.properties.linkedEnvironmentMetadata eq null"
+                          status: 409
+                          code: EnvironmentAlreadyHasDatabase
+                          message: "The environment already has a Dataverse database."
+                        - "let(loc=first(filterby(settings.powerplatform.locations, 'name', item.location)), envId=item.name)"
+                        - "let(orgHost=concat('org', substring(hash('dataverse-org', envId), 0, 8), '.', loc.crm, '.dynamics.com'))"
+                        - >-
+                          update(entity=item, set=object('properties', object('databaseType', 'CommonDataService', 'lastModifiedTime', now('ms'),
+                            'linkedEnvironmentMetadata', object('resourceId', guid('dataverse-org', envId), 'friendlyName', item.properties.displayName,
+                              'uniqueName', concat('unq', substring(replace(guid('dataverse-unique', envId), '-', ''), 0, 24)),
+                              'domainName', first(split(orgHost, '.')), 'version', '9.2.26112.144', 'instanceUrl', concat('https://', orgHost, '/'),
+                              'instanceApiUrl', concat('https://', first(split(orgHost, '.')), '.api.', loc.crm, '.dynamics.com'),
+                              'baseLanguage', coalesce(body.baseLanguage, 1033), 'instanceState', 'Ready', 'createdTime', now('ms'), 'platformSku', 'Standard')),
+                            '_orgHost', orgHost))
+
+  powerplatform:
+    hosts: [api.powerplatform.com]
+    audiences: ['https://api.powerplatform.com', '8578e004-a5c6-46e7-913e-12f58912df43']
+    # No token: the pack answers itself, with the challenge of the real service (see ppCaller).
+    requireToken: false
+    annotations: false
+    resources:
+      environmentmanagement:
+        guard: "run(ppCaller) | run(ppApiVersion)"
+        children:
+          # GET /environmentmanagement/environments: the environments the caller can use (EnvironmentList of
+          # EnvironmentResponse, api-version 2024-10-01; learn.microsoft.com/rest/api/power-platform/environmentmanagement/
+          # environments/list-environments-for-user). `state` is the management state (Ready); `createdBy` is
+          # EnvironmentPrincipal {id, type}. There is no isDefault here (type 'Default' says it).
+          environments:
+            function:
+              steps:
+                - run: ppCaller
+                - "let(all=query('bap:/providers/Microsoft.BusinessAppPlatform/scopes/admin/environments'))"
+                - "let(mine=filter(all, 'isAdmin or x.properties.isDefault eq true or x._ownerId eq caller.oid'))"
+                - >-
+                  return(object('value', mapitems(mine, 'object(''id'', x.name, ''displayName'', x.properties.displayName, ''tenantId'', x.properties.tenantId,
+                    ''type'', x.properties.environmentSku, ''geo'', x.location, ''azureRegion'', x.properties.azureRegion,
+                    ''url'', x.properties.linkedEnvironmentMetadata.instanceUrl, ''dataverseId'', x.properties.linkedEnvironmentMetadata.resourceId,
+                    ''domainName'', x.properties.linkedEnvironmentMetadata.domainName, ''version'', x.properties.linkedEnvironmentMetadata.version,
+                    ''createdDateTime'', x.properties.createdTime, ''deletedDateTime'', null, ''state'', x.properties.states.management.id,
+                    ''createdBy'', iif(x.properties.createdBy.id eq null, null, object(''id'', x.properties.createdBy.id, ''type'', coalesce(x.properties.createdBy.type, ''User''))),
+                    ''createdFor'', iif(x._ownerId eq null, null, object(''id'', x._ownerId, ''type'', ''User'')),
+                    ''adminMode'', ''Disabled'', ''backgroundOperationsState'', ''Enabled'', ''protectionLevel'', ''Standard'', ''environmentGroupId'', null)')))
+          provisioning:
+            children:
+              # GET /environmentmanagement/provisioning/locations (ProvisioningLocations).
+              locations:
+                function:
+                  steps:
+                    - >-
+                      return(object(
+                        'collection', mapitems(settings.powerplatform.locations, 'object(''name'', x.name, ''displayName'', x.displayName, ''code'', x.code, ''isDefault'', x.isDefault, ''isDisabled'', false, ''canProvisionDatabase'', true, ''hasFirstReleaseIslandAvailableForProvisioning'', false)'),
+                        'locationSelectionMode', settings.powerplatform.locationSelectionMode,
+                        'macroRegions', mapitems(settings.powerplatform.macroRegions, 'object(''macroRegionId'', x.macroRegionId, ''displayName'', x.displayName, ''dataResidencyNote'', x.dataResidencyNote)')))
+              # POST /environmentmanagement/provisioning/environments (Provision New Environment): 202 Accepted.
+              environments:
+                action:
+                  status: 202
+                  steps:
+                    - run: ppCaller
+                    - "let(errors=object(), mode=settings.powerplatform.locationSelectionMode)"
+                    - if: "trim(coalesce(body.displayName, '')) eq ''"
+                      then: "set(displayName=object('errorMessages', array('The DisplayName field is required.')), on='errors')"
+                    - if: "not(contains(settings.powerplatform.skus, coalesce(body.environmentSku, '')))"
+                      then: "set(environmentSku=object('errorMessages', array(concat('The environment SKU ''', coalesce(body.environmentSku, ''), ''' is not valid.')), 'suggestedValue', 'Developer'), on='errors')"
+                    - if: "body.location ne null and body.macroRegion ne null"
+                      then: "set(location=object('errorMessages', array('Location and MacroRegion are mutually exclusive.')), on='errors')"
+                    - if: "mode eq 'MacroRegion' and body.location ne null and body.macroRegion eq null"
+                      then: "set(location=object('errorMessages', array('This tenant provisions environments by macro region: pass macroRegion instead of location.')), on='errors')"
+                    - if: "mode eq 'Region' and body.macroRegion ne null and body.location eq null"
+                      then: "set(macroRegion=object('errorMessages', array('This tenant provisions environments by location: pass location instead of macroRegion.')), on='errors')"
+                    - "let(macro=first(filterby(settings.powerplatform.macroRegions, 'macroRegionId', coalesce(body.macroRegion, ''))))"
+                    - "let(loc=first(filterby(settings.powerplatform.locations, 'name', coalesce(body.location, macro.defaultLocation, ''))))"
+                    - if: "body.macroRegion ne null and macro eq null"
+                      then: "set(macroRegion=object('errorMessages', array(concat('The macro region ''', body.macroRegion, ''' is not supported.')), 'suggestedValue', 'eu-efta'), on='errors')"
+                    - if: "body.location ne null and loc eq null"
+                      then: "set(location=object('errorMessages', array(concat('The location ''', body.location, ''' is not supported.')), 'suggestedValue', 'unitedstates'), on='errors')"
+                    - "let(withDatabase=body.databaseType eq 'CommonDataService')"
+                    - if: "withDatabase and body.location eq null and body.macroRegion eq null"
+                      then: "set(location=object('errorMessages', array('CommonDataService requires either location or macroRegion.')), on='errors')"
+                    - if: "withDatabase and body.linkedEnvironmentMetadata.baseLanguageCode eq null"
+                      then: "set(baseLanguageCode=object('errorMessages', array('CommonDataService requires linkedEnvironmentMetadata.baseLanguageCode.')), on='errors')"
+                    - if: "withDatabase and body.linkedEnvironmentMetadata.currency.code eq null"
+                      then: "set(currencyCode=object('errorMessages', array('CommonDataService requires linkedEnvironmentMetadata.currency.code.')), on='errors')"
+                    - if: "count(keys(errors)) gt 0"
+                      then:
+                        - respond:
+                            status: 400
+                            body:
+                              errorDetail: { code: ValidationFailed, fieldErrors: "${errors}" }
+                    - "let(ownerId=coalesce(body.usedBy.id, caller.oid))"
+                    # Only administrators provision Production/Sandbox environments or environments for someone else;
+                    # everyone may create a Developer environment for themselves (the default tenant setting).
+                    - validate: "isAdmin or (body.environmentSku eq 'Developer' and ownerId eq caller.oid)"
+                      status: 403
+                      code: Forbidden
+                      message: "The caller is not allowed to create this environment. Only administrators can create environments of this type or for other users."
+                    - run: bapPrincipal
+                    - "let(displayName=body.displayName, sku=body.environmentSku, language=coalesce(body.linkedEnvironmentMetadata.baseLanguageCode, 1033), currencyCode=body.linkedEnvironmentMetadata.currency.code, isDefault=false, envId=null)"
+                    - run: ppCreateEnvironment
+                    - if: "body.billingPolicy.id ne null"
+                      then:
+                        - "create(in=concat('/licensing/billingPolicies/', body.billingPolicy.id, '/environments'), value=object('environmentId', environment.name, 'billingPolicyId', body.billingPolicy.id))"
+                    - respond:
+                        status: 202
+                        headers:
+                          Location: "${concat('https://api.powerplatform.com/environmentmanagement/environments/', environment.name, '?api-version=2024-10-01')}"
+      licensing:
+        guard:
+          - run: ppCaller
+          - run: ppApiVersion
+          - validate: "isAdmin"
+            status: 403
+            code: Forbidden
+            message: "The caller is not authorized to perform this operation. Billing policies are managed by Power Platform administrators."
+        children:
+          billingPolicies:
+            collection: ppBillingPolicy
+            keys: [id]
+            notFound:
+              code: BillingPolicyNotFound
+              message: "The billing policy '{key}' was not found."
+            hooks:
+              # Create Billing Policy: validates the request and creates the Microsoft.PowerPlatform/accounts resource
+              # in the Azure resource group (through ARM, with the caller's Azure RBAC).
+              beforeCreate:
+                - validate: "trim(coalesce(item.name, '')) ne ''"
+                  status: 400
+                  code: InvalidRequest
+                  message: "The billing policy name is required."
+                - validate: "matches(item.name, '^[A-Za-z0-9][A-Za-z0-9_-]{2,99}$')"
+                  status: 400
+                  code: InvalidRequest
+                  message: "The billing policy name may contain only letters, digits, '-' and '_' (3-100 characters)."
+                - validate: "count(filterby(query('/licensing/billingPolicies'), 'name', item.name)) eq 0"
+                  status: 409
+                  code: BillingPolicyNameConflict
+                  message: "${concat('A billing policy named ''', item.name, ''' already exists.')}"
+                - validate: "count(filterby(settings.powerplatform.locations, 'name', coalesce(item.location, ''))) eq 1"
+                  status: 400
+                  code: InvalidRequest
+                  message: "${concat('The location ''', coalesce(item.location, ''), ''' is not a supported Power Platform geography.')}"
+                - validate: "item.status eq null or item.status eq 'Enabled' or item.status eq 'Disabled'"
+                  status: 400
+                  code: InvalidRequest
+                  message: "The status must be Enabled or Disabled."
+                - validate: "matches(coalesce(item.billingInstrument.subscriptionId, ''), '^[0-9a-fA-F]{8}-([0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}$') and trim(coalesce(item.billingInstrument.resourceGroup, '')) ne ''"
+                  status: 400
+                  code: InvalidRequest
+                  message: "The billing instrument requires a subscriptionId (GUID) and a resourceGroup."
+                - run: bapPrincipal
+                - "let(policyId=newid(), stamp=now('ms'), armId=concat('/subscriptions/', item.billingInstrument.subscriptionId, '/resourceGroups/', item.billingInstrument.resourceGroup, '/providers/Microsoft.PowerPlatform/accounts/', item.name))"
+                - request:
+                    method: PUT
+                    url: "${concat('https://management.azure.com', armId, '?api-version=2020-10-30-preview')}"
+                    body: { location: "${item.location}", properties: { billingPolicyId: "${policyId}", description: "${concat('Power Platform billing policy ', item.name)}" } }
+                    failOnError: false
+                  as: arm
+                - if: "arm.status ge 400"
+                  then:
+                    - respond:
+                        status: 400
+                        body:
+                          error:
+                            code: BillingInstrumentValidationFailed
+                            message: "${concat('The billing instrument could not be validated in Azure: ', coalesce(arm.body.error.code, tostring(arm.status)), ': ', coalesce(arm.body.error.message, ''))}"
+                - "set(id=policyId, status=coalesce(item.status, 'Enabled'), billingInstrument=object('id', armId, 'subscriptionId', item.billingInstrument.subscriptionId, 'resourceGroup', item.billingInstrument.resourceGroup), createdOn=stamp, lastModifiedOn=stamp, createdBy=object('id', caller.oid, 'type', 'User'), lastModifiedBy=object('id', caller.oid, 'type', 'User'))"
+              afterCreate:
+                - "create(in='powerplatformTenant:/licensing/BillingPolicies', value=object('id', item.id, 'name', item.name, 'payGoEntitlements', array()))"
+              beforeDelete:
+                - "let(armId=item.billingInstrument.id)"
+                - request:
+                    method: DELETE
+                    url: "${concat('https://management.azure.com', armId, '?api-version=2020-10-30-preview')}"
+                    failOnError: false
+                  as: arm
+                - "delete(at=concat('powerplatformTenant:/licensing/BillingPolicies/', item.id))"
+            children:
+              # Linked environments (BillingPolicyEnvironmentResponseModelV1); POST …/environments/add|remove.
+              environments:
+                collection: ppBillingPolicyEnvironment
+                keys: [environmentId]
+                deny: [POST, PATCH, PUT, DELETE]
+                notFound:
+                  code: BillingPolicyEnvironmentNotFound
+                  message: "The environment '{key}' is not linked to this billing policy."
+                collectionChildren:
+                  add:
+                    action:
+                      status: 200
+                      steps:
+                        - validate: "body.environmentIds ne null and count(body.environmentIds) gt 0"
+                          status: 400
+                          code: InvalidRequest
+                          message: "environmentIds must contain at least one environment id."
+                        - foreach: "body.environmentIds"
+                          as: envId
+                          do:
+                            - validate: "get(concat('bap:/providers/Microsoft.BusinessAppPlatform/scopes/admin/environments/', envId)) ne null"
+                              status: 404
+                              code: EnvironmentNotFound
+                              message: "${concat('The environment ''', envId, ''' was not found.')}"
+                            # An environment is linked to at most one billing policy: linking moves it.
+                            - foreach: "query('/licensing/billingPolicies')"
+                              as: other
+                              do: "delete(at=concat('/licensing/billingPolicies/', other.id, '/environments/', envId))"
+                            - "create(in=concat('/licensing/billingPolicies/', parent.id, '/environments'), value=object('environmentId', envId, 'billingPolicyId', parent.id))"
+                  remove:
+                    action:
+                      status: 200
+                      steps:
+                        - validate: "body.environmentIds ne null and count(body.environmentIds) gt 0"
+                          status: 400
+                          code: InvalidRequest
+                          message: "environmentIds must contain at least one environment id."
+                        - foreach: "body.environmentIds"
+                          as: envId
+                          do: "delete(at=concat('/licensing/billingPolicies/', parent.id, '/environments/', envId))"
+
+  # The tenant licensing host used by the Power Platform admin center for pay-as-you-go meters (undocumented,
+  # api-version=1): https://{tenant id without dashes minus its last two hex digits}.{last two}.tenant.api.powerplatform.com
+  # GET/PUT /licensing/BillingPolicies/{id}: payGoEntitlements and the linked environment ids. PUT replaces them.
+  powerplatformTenant:
+    hosts: ['*.tenant.api.powerplatform.com']
+    audiences: ['https://api.powerplatform.com', '8578e004-a5c6-46e7-913e-12f58912df43']
+    # No token: the pack answers itself, with the challenge of the real service (see ppCaller).
+    requireToken: false
+    annotations: false
+    resources:
+      licensing:
+        children:
+          BillingPolicies:
+            collection: ppTenantBillingPolicy
+            keys: [id]
+            upsert: { createdStatus: 200 }
+            deny: [POST, PATCH, DELETE]
+            notFound:
+              code: BillingPolicyNotFound
+              message: "The billing policy '{key}' was not found."
+            guard:
+              - run: ppCaller
+              - "let(hex=replace(tenant.id, '-', ''), host=tolower(first(split(replace(request.url, 'https://', ''), '/'))))"
+              - validate: "host eq concat(substring(hex, 0, 30), '.', substring(hex, 30), '.tenant.api.powerplatform.com')"
+                status: 403
+                code: Forbidden
+                message: "The tenant of this host does not match the tenant of the access token."
+              - validate: "prop(params, 'api-version') eq '1'"
+                status: 400
+                code: UnsupportedApiVersion
+                message: "${concat('The api-version ''', coalesce(prop(params, 'api-version'), ''), ''' is not supported. Supported versions: 1.')}"
+              - validate: "isAdmin"
+                status: 403
+                code: Forbidden
+                message: "The caller is not authorized to perform this operation. Billing policies are managed by Power Platform administrators."
+              # PUT only replaces an existing policy (policies are created through the licensing API).
+              - if: "request.method eq 'PUT'"
+                then:
+                  - validate: "get(concat('/licensing/BillingPolicies/', last(split(request.path, '/')))) ne null"
+                    status: 404
+                    code: BillingPolicyNotFound
+                    message: "The billing policy was not found."
+                  - validate: "body.payGoEntitlements ne null and count(filter(body.payGoEntitlements, 'x.entitlementId eq null or x.productCategory eq null or (x.payAsYouGoState ne true and x.payAsYouGoState ne false)')) eq 0"
+                    status: 400
+                    code: InvalidRequest
+                    message: "Each pay-as-you-go entitlement needs entitlementId, productCategory and a boolean payAsYouGoState."
+                  - validate: "body.environmentIds eq null or count(filter(body.environmentIds, 'get(concat(''bap:/providers/Microsoft.BusinessAppPlatform/scopes/admin/environments/'', x)) eq null')) eq 0"
+                    status: 400
+                    code: InvalidRequest
+                    message: "Every environment id must name an existing environment."
+            hooks:
+              beforeUpdate:
+                - "let(prevId=item.id)"
+              afterUpdate:
+                # environmentIds is the full set of linked environments: sync the licensing API's links.
+                - if: "body.environmentIds ne null"
+                  then:
+                    - foreach: "query(concat('powerplatform:/licensing/billingPolicies/', prevId, '/environments'))"
+                      as: link
+                      do:
+                        - if: "not(contains(body.environmentIds, link.environmentId))"
+                          then: "delete(at=concat('powerplatform:/licensing/billingPolicies/', prevId, '/environments/', link.environmentId))"
+                    - foreach: "body.environmentIds"
+                      as: envId
+                      do:
+                        - foreach: "query('powerplatform:/licensing/billingPolicies')"
+                          as: other
+                          do:
+                            - if: "other.id ne prevId"
+                              then: "delete(at=concat('powerplatform:/licensing/billingPolicies/', other.id, '/environments/', envId))"
+                        - if: "get(concat('powerplatform:/licensing/billingPolicies/', prevId, '/environments/', envId)) eq null"
+                          then: "create(in=concat('powerplatform:/licensing/billingPolicies/', prevId, '/environments'), value=object('environmentId', envId, 'billingPolicyId', prevId))"
+                - "update(entity=item, set=object('id', prevId, 'payGoEntitlements', body.payGoEntitlements), merge=false)"
+
+seed:
+  # Resource service principals (first-party apps) so Entra issues tokens for these audiences.
+  - "create(in='/servicePrincipals', value=object('id', 'f2c1b0a3-0000-4000-8000-0000000000b1', 'appId', '0e0bf3cc-3078-4fd4-9ef3-cb6dc0245b10', 'displayName', 'PowerApps-Advisor', 'servicePrincipalNames', array('https://api.bap.microsoft.com/', 'https://api.bap.microsoft.com', '0e0bf3cc-3078-4fd4-9ef3-cb6dc0245b10'), 'appOwnerOrganizationId', 'f8cdef31-a31e-4b4a-93e4-5f571e91255a', 'oauth2PermissionScopes', array(object('id', guid('bap', 'user_impersonation'), 'value', 'user_impersonation', 'type', 'User', 'isEnabled', true, 'adminConsentDisplayName', 'Access the Business Application Platform as the signed-in user'))))"
+  - "create(in='/servicePrincipals', value=object('id', 'f2c1b0a3-0000-4000-8000-0000000000b2', 'appId', '8578e004-a5c6-46e7-913e-12f58912df43', 'displayName', 'Power Platform API', 'servicePrincipalNames', array('https://api.powerplatform.com', 'https://api.powerplatform.com/', '8578e004-a5c6-46e7-913e-12f58912df43'), 'appOwnerOrganizationId', 'f8cdef31-a31e-4b4a-93e4-5f571e91255a', 'oauth2PermissionScopes', array(object('id', guid('ppapi', 'user_impersonation'), 'value', 'user_impersonation', 'type', 'User', 'isEnabled', true, 'adminConsentDisplayName', 'Access the Power Platform API as the signed-in user'))))"
+  # The tenant's default environment (every tenant has one) with its Dataverse organization.
+  - "let(loc=first(filterby(settings.powerplatform.locations, 'name', 'unitedstates')), principal=object('id', '6e7b768e-07e2-4810-8459-485f84f8f204', 'displayName', 'Megan Bowen', 'email', 'megan@contoso.com', 'type', 'User', 'tenantId', tenant.id, 'userPrincipalName', 'megan@contoso.com'))"
+  - "let(envId=concat('Default-', tenant.id), displayName='Contoso (default)', sku='Default', language=1033, currencyCode='USD', isDefault=true, withDatabase=true, ownerId=null)"
+  - run: ppCreateEnvironment

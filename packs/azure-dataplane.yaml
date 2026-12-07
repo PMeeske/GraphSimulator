@@ -1,0 +1,165 @@
+# Azure data planes. Key Vault secrets (https://{vault}.vault.azure.net/secrets/...?api-version=7.4):
+# one store partition per vault host, versions kept per secret, soft delete, and data-plane Azure RBAC
+# evaluated with the same role assignments as ARM (`armallowed(scope, dataAction, true)`).
+# Every request must carry a bearer token: tokenless calls get the 401 challenge
+# (`WWW-Authenticate: Bearer authorization="…", resource="…"`) the Key Vault SDKs use to discover the tenant.
+types:
+  kvSecret:
+    open: true
+    key: name
+    properties:
+      name: string readOnly
+      value: string
+      # SecretBundle ids are versioned; SecretItems in GET /secrets carry the secret id without the version.
+      id: { type: string, readOnly: true, computed: "iif(endswith(request.path, '/secrets'), replace(item.id, concat('/', item._version), ''), item.id)" }
+      contentType: string
+      attributes: object
+      tags: object
+      kid: string readOnly
+      managed: boolean readOnly
+    defaults:
+      attributes: { enabled: true, recoveryLevel: Recoverable+Purgeable, recoverableDays: 90 }
+      tags: {}
+
+  kvSecretVersion:
+    open: true
+    key: version
+
+  kvDeletedSecret:
+    open: true
+    key: name
+    properties:
+      # DeletedSecretBundle: versioned id; DeletedSecretItem (GET /deletedsecrets): id without the version.
+      id: { type: string, readOnly: true, computed: "iif(endswith(request.path, '/deletedsecrets'), replace(item.id, concat('/', item._version), ''), item.id)" }
+
+programs:
+  # `vaultName` from the request host; `vault` = the ARM vault resource; `dataAction` = the operation to check.
+  keyVaultAuthorize:
+    - "let(vaultName=first(split(replace(request.url, 'https://', ''), '.')))"
+    # Anonymous (tokenless) callers: 401 + challenge. Internal callers (system, DSL `request` overrides) are not challenged.
+    - if: "header('Authorization') eq null and caller.isSystem eq true and caller.name eq null and caller.upn eq null"
+      then:
+        - respond:
+            status: 401
+            headers:
+              WWW-Authenticate: "${concat('Bearer authorization=\"https://login.microsoftonline.com/', tenant.id, '\", resource=\"https://vault.azure.net\"')}"
+            body:
+              error: { code: Unauthorized, message: "AKV10000: Request is missing a Bearer or PoP token." }
+    - validate: "prop(params, 'api-version') ne null"
+      status: 400
+      code: BadParameter
+      message: "The request URI contains an invalid or missing 'api-version' parameter. Clients must specify the api-version query parameter; there is no default."
+    - "let(vault=armresource('Microsoft.KeyVault/vaults', vaultName))"
+    - validate: "vault ne null"
+      status: 404
+      code: VaultNotFound
+      message: "${concat('The vault ', vaultName, ' was not found.')}"
+    - if: "not(caller.isSystem eq true or armallowed(vault.id, dataAction, true))"
+      then:
+        - "let(objectName=coalesce(at(split(request.path, '/'), 1), ''))"
+        - respond:
+            status: 403
+            body:
+              error:
+                code: Forbidden
+                message: "${concat('Caller is not authorized to perform action on resource.\r\nIf role assignments, deny assignments or role definitions were changed recently, please observe propagation time.\r\nCaller: appid=', coalesce(caller.appId, ''), ';oid=', coalesce(caller.oid, ''), ';iss=https://sts.windows.net/', tenant.id, '/\r\nAction: ''', dataAction, '''\r\nResource: ''', tolower(vault.id), '/secrets/', objectName, '''\r\nAssignment: (not found)\r\nDenyAssignmentId: null\r\nDecisionReason: null \r\nVault: ', vaultName, ';location=', vault.location, '\r\n')}"
+                innererror: { code: ForbiddenByRbac }
+
+  # `epoch` = the engine clock as Unix seconds (Key Vault attributes are epoch seconds): days-from-civil arithmetic.
+  kvNow:
+    - "let(nowText=now())"
+    - "let(cy=int(formatdate(nowText, 'yyyy')), cm=int(formatdate(nowText, 'MM')), cd=int(formatdate(nowText, 'dd')), ch=int(formatdate(nowText, 'HH')), cmin=int(formatdate(nowText, 'mm')), csec=int(formatdate(nowText, 'ss')))"
+    - "let(cyy=cy sub iif(cm le 2, 1, 0))"
+    - "let(era=int(cyy div 400))"
+    - "let(yoe=cyy sub era mul 400)"
+    - "let(mp=iif(cm gt 2, cm sub 3, cm add 9))"
+    - "let(doy=int((153 mul mp add 2) div 5) add cd sub 1)"
+    - "let(doe=yoe mul 365 add int(yoe div 4) sub int(yoe div 100) add doy)"
+    - "let(epoch=int((era mul 146097 add doe sub 719468) mul 86400 add ch mul 3600 add cmin mul 60 add csec))"
+
+  # A new secret version (Set Secret): new version id, fresh attributes; tags/contentType come from this request only.
+  keyVaultNewVersion:
+    - "let(version=newid('hex'))"
+    - "let(secretId=concat('https://', vaultName, '.vault.azure.net/secrets/', item.name, '/', version), attrs=merge(object('enabled', true), coalesce(input.attributes, object()), object('created', epoch, 'updated', epoch, 'recoveryLevel', 'Recoverable+Purgeable', 'recoverableDays', 90)))"
+
+services:
+  keyvault:
+    hosts: ['*.vault.azure.net', '*.vault.usgovcloudapi.net', '*.vault.azure.cn']
+    audiences: ["https://vault.azure.net", "cfa8b339-82a2-471a-a3c9-0fc0be7a4093"]
+    # No token: the pack answers itself, with the challenge of the real service (see keyVaultAuthorize).
+    requireToken: false
+    partitionByHost: true
+    annotations: false
+    resources:
+      secrets:
+        collection: kvSecret
+        keys: [name]
+        upsert: { createdStatus: 200 }
+        listOmit: [value, name, _version]
+        defaultChild: versions
+        notFound:
+          code: SecretNotFound
+          message: "A secret with (name/id) {key} was not found in this key vault. If you recently deleted this secret you may be able to recover it using the correct recovery command. For help resolving this issue, please see https://go.microsoft.com/fwlink/?linkid=2125182"
+        # Data-plane RBAC for every request on secrets (and their versions).
+        guard: "let(dataAction=iif(request.method eq 'GET', iif(endswith(request.path, '/secrets') or endswith(request.path, '/versions'), 'Microsoft.KeyVault/vaults/secrets/readMetadata/action', 'Microsoft.KeyVault/vaults/secrets/getSecret/action'), iif(request.method eq 'DELETE', 'Microsoft.KeyVault/vaults/secrets/delete', 'Microsoft.KeyVault/vaults/secrets/setSecret/action'))) | run(keyVaultAuthorize)"
+        hooks:
+          beforeCreate:
+            - "let(vaultName=first(split(replace(request.url, 'https://', ''), '.')))"
+            # A soft-deleted name cannot be reused until it is recovered or purged.
+            - if: "item._recovered ne true and get(concat('/deletedsecrets/', item.name)) ne null"
+              then:
+                - respond:
+                    status: 409
+                    body:
+                      error:
+                        code: Conflict
+                        message: "${concat('Secret ', item.name, ' is currently in a deleted but recoverable state, and its name cannot be reused; in this state, the secret can only be recovered or purged.')}"
+                        innererror: { code: ObjectIsDeletedButRecoverable }
+            - if: "item._recovered ne true"
+              then:
+                - run: kvNow
+                - run: keyVaultNewVersion
+                - "set(id=secretId, _version=version, attributes=attrs)"
+          afterCreate: "create(in='/secrets/${item.name}/versions', value=object('version', item._version, 'value', item.value, 'id', item.id, 'attributes', item.attributes, 'contentType', item.contentType, 'tags', item.tags))"
+          # PUT on an existing name = Set Secret (a new version); PATCH = Update Secret (attributes of the current version).
+          beforeUpdate: "let(vaultName=first(split(replace(request.url, 'https://', ''), '.')), prev=omit(item), prevVersion=item._version) | run(kvNow)"
+          afterUpdate:
+            - if: "request.method eq 'PATCH'"
+              then:
+                - "let(attrs=merge(prev.attributes, coalesce(input.attributes, object()), object('updated', epoch)))"
+                - "update(entity=item, set=object('value', prev.value, 'id', prev.id, 'attributes', attrs), merge=false)"
+                - "update(at=concat('/secrets/', item.name, '/versions/', prevVersion), set=object('attributes', attrs, 'contentType', item.contentType, 'tags', item.tags), merge=false)"
+              else:
+                - run: keyVaultNewVersion
+                - "update(entity=item, set=object('id', secretId, '_version', version, 'attributes', attrs, 'contentType', input.contentType, 'tags', coalesce(input.tags, object())), merge=false)"
+                - "create(in='/secrets/${item.name}/versions', value=object('version', version, 'value', item.value, 'id', secretId, 'attributes', attrs, 'contentType', input.contentType, 'tags', coalesce(input.tags, object())))"
+          # Soft delete keeps the value and every version for recovery (scheduled purge after 90 days).
+          beforeDelete: "let(vaultName=first(split(replace(request.url, 'https://', ''), '.'))) | run(kvNow) | create(in='/deletedsecrets', value=merge(omit(item, 'value'), object('name', item.name, '_value', item.value, '_version', item._version, '_versions', mapitems(query(concat('/secrets/', item.name, '/versions')), 'omit(x)'), 'recoveryId', concat('https://', vaultName, '.vault.azure.net/deletedsecrets/', item.name), 'deletedDate', epoch, 'scheduledPurgeDate', epoch add 7776000)))"
+          afterDelete: "respond(status=200, body=omit(get(concat('/deletedsecrets/', item.name)), 'name'))"
+        children:
+          versions:
+            collection: kvSecretVersion
+            listOmit: [value, version]
+            notFound:
+              code: SecretNotFound
+              message: "A secret with (name/id) {key} was not found in this key vault. If you recently deleted this secret you may be able to recover it using the correct recovery command. For help resolving this issue, please see https://go.microsoft.com/fwlink/?linkid=2125182"
+      deletedsecrets:
+        collection: kvDeletedSecret
+        keys: [name]
+        listOmit: [name]
+        notFound:
+          code: SecretNotFound
+          message: "Deleted Secret not found"
+        guard: "let(dataAction=iif(request.method eq 'GET', 'Microsoft.KeyVault/vaults/secrets/readMetadata/action', iif(endswith(request.path, '/recover'), 'Microsoft.KeyVault/vaults/secrets/recover/action', 'Microsoft.KeyVault/vaults/secrets/purge/action'))) | run(keyVaultAuthorize)"
+        children:
+          recover:
+            action:
+              status: 200
+              # Restores the secret under its last version id, with its whole version history.
+              steps:
+                - "create(in='/secrets', value=object('name', item.name, 'value', item._value, 'contentType', item.contentType, 'tags', item.tags, 'attributes', item.attributes, 'id', item.id, '_version', item._version, '_recovered', true))"
+                - foreach: "filter(coalesce(item._versions, array()), 'x.version ne item._version')"
+                  as: v
+                  do: "create(in='/secrets/${item.name}/versions', value=v)"
+                - "delete(entity=item)"
+                - "return(omit(get(concat('/secrets/', item.name)), 'name', 'value'))"

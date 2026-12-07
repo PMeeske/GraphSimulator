@@ -1,0 +1,590 @@
+# Microsoft Graph: Planner (plans, buckets, tasks, details), Microsoft To Do (lists, tasks, checklist items, linked
+# resources), OneNote (notebooks, sections, pages). Planner ETag/If-Match concurrency, group-membership access and
+# open-type merge semantics (assignments, checklist) are DSL business logic.
+permissions:
+  planner:
+    read:
+      self: [Tasks.Read, Tasks.ReadWrite, Group.Read.All, Group.ReadWrite.All]
+      other: [Tasks.Read, Tasks.ReadWrite, Group.Read.All, Group.ReadWrite.All]
+      app: [Tasks.Read.All, Tasks.ReadWrite.All]
+    write:
+      self: [Tasks.ReadWrite, Group.ReadWrite.All]
+      other: [Tasks.ReadWrite, Group.ReadWrite.All]
+      app: [Tasks.ReadWrite.All]
+  todo:
+    read:
+      self: [Tasks.Read, Tasks.ReadWrite]
+      other: [Tasks.Read.Shared, Tasks.ReadWrite.Shared]
+      app: [Tasks.Read.All, Tasks.ReadWrite.All]
+    write:
+      self: [Tasks.ReadWrite]
+      other: [Tasks.ReadWrite.Shared]
+      app: [Tasks.ReadWrite.All]
+  notes:
+    read:
+      self: [Notes.Read, Notes.ReadWrite, Notes.Read.All, Notes.ReadWrite.All]
+      other: [Notes.Read.All, Notes.ReadWrite.All]
+      app: [Notes.Read.All, Notes.ReadWrite.All]
+    write:
+      self: [Notes.Create, Notes.ReadWrite, Notes.ReadWrite.All]
+      other: [Notes.ReadWrite.All]
+      app: [Notes.ReadWrite.All]
+
+types:
+  # ---------------------------------------------------------------- Planner
+  plannerPlan:
+    odataType: '#microsoft.graph.plannerPlan'
+    open: true
+    # Update plannerPlan: 204 No Content (200 + the plan with Prefer: return=representation).
+    updateResponse: noContent
+    properties:
+      id: string readOnly
+      title: { type: string, required: true }
+      owner: string
+      container: object
+      createdDateTime: datetime readOnly
+      createdBy: object readOnly
+      '@odata.etag': string readOnly
+    defaults:
+      createdDateTime: ${now()}
+      createdBy: "${object('user', object('id', caller.oid))}"
+      '@odata.etag': "W/\"${base64(newid('short'))}\""
+    hooks:
+      beforeCreate:
+        # The container is a group: container.url (…/groups/{id}), container.containerId or the legacy `owner`.
+        - "let(containerId=coalesce(input.container.containerId, input.owner, iif(input.container.url ne null, last(split(coalesce(input.container.url, ''), '/')), null)))"
+        - validate: "containerId ne null"
+          status: 400
+          code: BadRequest
+          message: "The plan container (group) is required."
+        - "let(containerGroup=get(concat('/groups/', containerId)))"
+        - validate: "containerGroup ne null"
+          status: 404
+          code: NotFound
+          message: "The container group was not found."
+        - "let(plannerGroup=containerGroup) | run(plannerGroupMember)"
+        - "set(owner=containerId, container=object('containerId', containerId, 'type', 'group', 'url', concat('https://graph.microsoft.com/v1.0/groups/', containerId)))"
+      afterCreate: "create(in='/planner/plans/${item.id}/details', value=object('id', item.id))"
+      beforeUpdate: "run(plannerConcurrency)"
+      afterUpdate: "run(plannerRepresentation)"
+      beforeDelete: "run(plannerDeleteConcurrency)"
+      # A plan takes its buckets and tasks with it.
+      afterDelete:
+        - foreach: "filter(query('/planner/tasks'), 'x.planId eq item.id')"
+          as: t
+          do: "delete(entity=t)"
+        - foreach: "filter(query('/planner/buckets'), 'x.planId eq item.id')"
+          as: b
+          do: "delete(entity=b)"
+
+  plannerPlanDetails:
+    odataType: '#microsoft.graph.plannerPlanDetails'
+    open: true
+    updateResponse: noContent
+    properties:
+      id: string readOnly
+      categoryDescriptions: object
+      sharedWith: object
+      '@odata.etag': string readOnly
+    defaults:
+      categoryDescriptions: { category1: null, category2: null, category3: null, category4: null, category5: null, category6: null }
+      sharedWith: {}
+      '@odata.etag': "W/\"${base64(newid('short'))}\""
+    hooks:
+      beforeUpdate: "run(plannerConcurrency)"
+      afterUpdate: "run(plannerRepresentation)"
+
+  plannerBucket:
+    odataType: '#microsoft.graph.plannerBucket'
+    open: true
+    updateResponse: noContent
+    properties:
+      id: string readOnly
+      name: { type: string, required: true }
+      planId: { type: string, required: true }
+      orderHint: string
+      '@odata.etag': string readOnly
+    defaults:
+      orderHint: ' !'
+      '@odata.etag': "W/\"${base64(newid('short'))}\""
+    hooks:
+      beforeCreate:
+        - "let(plannerPlan=get(concat('/planner/plans/', input.planId)))"
+        - validate: "plannerPlan ne null"
+          status: 404
+          code: NotFound
+          message: "The plan was not found."
+        - "let(plannerGroup=get(concat('/groups/', plannerPlan.container.containerId))) | run(plannerGroupMember)"
+      beforeUpdate: "run(plannerConcurrency)"
+      afterUpdate: "run(plannerRepresentation)"
+      beforeDelete: "run(plannerDeleteConcurrency)"
+      # Deleting a bucket deletes the tasks in it.
+      afterDelete:
+        - foreach: "filter(query('/planner/tasks'), 'x.bucketId eq item.id')"
+          as: t
+          do: "delete(entity=t)"
+
+  plannerTask:
+    odataType: '#microsoft.graph.plannerTask'
+    open: true
+    updateResponse: noContent
+    properties:
+      id: string readOnly
+      title: { type: string, required: true }
+      planId: { type: string, required: true }
+      bucketId: string
+      percentComplete: integer
+      priority: integer
+      startDateTime: datetime
+      dueDateTime: datetime
+      completedDateTime: datetime readOnly
+      completedBy: object readOnly
+      assignments: object
+      appliedCategories: object
+      createdDateTime: datetime readOnly
+      createdBy: object readOnly
+      hasDescription: boolean readOnly
+      checklistItemCount: integer readOnly
+      activeChecklistItemCount: integer readOnly
+      referenceCount: integer readOnly
+      '@odata.etag': string readOnly
+    defaults:
+      percentComplete: 0
+      priority: 5
+      assignments: {}
+      appliedCategories: {}
+      hasDescription: false
+      checklistItemCount: 0
+      activeChecklistItemCount: 0
+      referenceCount: 0
+      createdDateTime: ${now()}
+      createdBy: "${object('user', object('id', caller.oid))}"
+      '@odata.etag': "W/\"${base64(newid('short'))}\""
+    hooks:
+      beforeCreate:
+        - "let(plannerPlan=get(concat('/planner/plans/', input.planId)))"
+        - validate: "plannerPlan ne null"
+          status: 404
+          code: NotFound
+          message: "The plan was not found."
+        - "let(plannerGroup=get(concat('/groups/', plannerPlan.container.containerId))) | run(plannerGroupMember)"
+        - validate: "input.bucketId eq null or get(concat('/planner/buckets/', input.bucketId)).planId eq input.planId"
+          status: 400
+          code: BadRequest
+          message: "The bucket does not belong to the plan of the task."
+        # plannerAssignment: the service stamps assignedBy / assignedDateTime.
+        - "let(prev=object(), patchObj=coalesce(input.assignments, object()), stamp=object('assignedBy', object('user', object('id', caller.oid)), 'assignedDateTime', now()))"
+        - run: openTypeMerge
+        - "set(assignments=merged)"
+      afterCreate: "create(in='/planner/tasks/${item.id}/details', value=object('id', item.id))"
+      beforeUpdate:
+        - run: plannerConcurrency
+        - validate: "changes.bucketId eq null or get(concat('/planner/buckets/', changes.bucketId)).planId eq item.planId"
+          status: 400
+          code: BadRequest
+          message: "The bucket does not belong to the plan of the task."
+        - "set(completedDateTime=now(), completedBy=object('user', object('id', caller.oid)), when=changes.percentComplete eq 100)"
+        - "set(completedDateTime=null, completedBy=null, when=changes.percentComplete ne null and changes.percentComplete lt 100)"
+        # assignments is an open type: PATCH adds/updates the named assignees and removes those set to null.
+        - "set(_prevAssignments=coalesce(item.assignments, object()), when=changes.assignments ne null)"
+      afterUpdate:
+        - if: "changes.assignments ne null"
+          then:
+            - "let(prev=coalesce(item._prevAssignments, object()), patchObj=changes.assignments, stamp=object('assignedBy', object('user', object('id', caller.oid)), 'assignedDateTime', now()))"
+            - run: openTypeMerge
+            - "update(entity=item, set=object('assignments', merged, '_prevAssignments', null), merge=false)"
+        - run: plannerRepresentation
+      beforeDelete: "run(plannerDeleteConcurrency)"
+
+  plannerTaskDetails:
+    odataType: '#microsoft.graph.plannerTaskDetails'
+    open: true
+    updateResponse: noContent
+    properties:
+      id: string readOnly
+      description: string
+      previewType: string
+      checklist: object
+      references: object
+      '@odata.etag': string readOnly
+    defaults:
+      description: ''
+      previewType: automatic
+      checklist: {}
+      references: {}
+      '@odata.etag': "W/\"${base64(newid('short'))}\""
+    hooks:
+      beforeUpdate:
+        - run: plannerConcurrency
+        - "set(_prevChecklist=coalesce(item.checklist, object()), when=changes.checklist ne null)"
+        - "set(_prevReferences=coalesce(item.references, object()), when=changes.references ne null)"
+      afterUpdate:
+        # checklist and references are open types: PATCH merges per key, null removes the entry.
+        - if: "changes.checklist ne null"
+          then:
+            - "let(prev=coalesce(item._prevChecklist, object()), patchObj=changes.checklist, stamp=object('lastModifiedDateTime', now(), 'lastModifiedBy', object('user', object('id', caller.oid))))"
+            - run: openTypeMerge
+            - "update(entity=item, set=object('checklist', merged, '_prevChecklist', null), merge=false)"
+        - if: "changes.references ne null"
+          then:
+            - "let(prev=coalesce(item._prevReferences, object()), patchObj=changes.references, stamp=object('lastModifiedDateTime', now(), 'lastModifiedBy', object('user', object('id', caller.oid))))"
+            - run: openTypeMerge
+            - "update(entity=item, set=object('references', merged, '_prevReferences', null), merge=false)"
+        # The task mirrors its details: hasDescription, checklist and reference counts (and gets a new ETag).
+        - "let(details=get(concat('/planner/tasks/', parent.id, '/details')))"
+        - "let(checks=mapitems(keys(coalesce(details.checklist, object())), 'prop(details.checklist, x)'))"
+        - "update(entity=parent, set=object('hasDescription', coalesce(details.description) ne null, 'checklistItemCount', count(checks), 'activeChecklistItemCount', count(filter(checks, 'x.isChecked ne true')), 'referenceCount', count(keys(coalesce(details.references, object()))), '@odata.etag', concat('W/\"', base64(newid('short')), '\"')))"
+        - run: plannerRepresentation
+
+  # ---------------------------------------------------------------- Microsoft To Do
+  todoTaskList:
+    odataType: '#microsoft.graph.todoTaskList'
+    open: true
+    properties:
+      id: string readOnly
+      displayName: { type: string, required: true }
+      isOwner: boolean readOnly
+      isShared: boolean readOnly
+      wellknownListName: string readOnly
+    defaults:
+      isOwner: true
+      isShared: false
+      wellknownListName: none
+
+  todoTask:
+    odataType: '#microsoft.graph.todoTask'
+    open: true
+    properties:
+      id: string readOnly
+      title: { type: string, required: true }
+      body: object
+      importance: { type: string, enum: [low, normal, high] }
+      status: { type: string, enum: [notStarted, inProgress, completed, waitingOnOthers, deferred] }
+      dueDateTime: object
+      startDateTime: object
+      reminderDateTime: object
+      isReminderOn: boolean
+      completedDateTime: object readOnly
+      categories: array
+      createdDateTime: datetime readOnly
+      lastModifiedDateTime: datetime readOnly
+    defaults:
+      importance: normal
+      status: notStarted
+      isReminderOn: false
+      categories: []
+      body: { content: '', contentType: text }
+      createdDateTime: ${now()}
+      lastModifiedDateTime: ${now()}
+    hooks:
+      # todoTask is an open type, so enums are checked here (Graph: 400 for an unknown enum member).
+      beforeCreate:
+        - run: todoTaskEnums
+      beforeUpdate:
+        - "let(input=changes) | run(todoTaskEnums)"
+        - "set(lastModifiedDateTime=now())"
+        - "set(completedDateTime=object('dateTime', now(), 'timeZone', 'UTC'), when=changes.status eq 'completed')"
+        - "set(completedDateTime=null, when=changes.status ne null and changes.status ne 'completed')"
+
+  linkedResource:
+    odataType: '#microsoft.graph.linkedResource'
+    open: true
+    properties:
+      id: string readOnly
+      webUrl: string
+      applicationName: string
+      displayName: string
+      externalId: string
+
+  checklistItem:
+    odataType: '#microsoft.graph.checklistItem'
+    open: true
+    properties:
+      id: string readOnly
+      displayName: { type: string, required: true }
+      isChecked: boolean
+      createdDateTime: datetime readOnly
+      checkedDateTime: datetime readOnly
+    defaults:
+      isChecked: false
+      createdDateTime: ${now()}
+    hooks:
+      beforeUpdate:
+        - "set(checkedDateTime=now(), when=changes.isChecked eq true)"
+        - "set(checkedDateTime=null, when=changes.isChecked eq false)"
+
+  # ---------------------------------------------------------------- OneNote
+  notebook:
+    odataType: '#microsoft.graph.notebook'
+    open: true
+    properties:
+      id: string readOnly
+      displayName: { type: string, required: true }
+      isDefault: boolean
+      isShared: boolean readOnly
+      userRole: string readOnly
+      createdDateTime: datetime readOnly
+      lastModifiedDateTime: datetime readOnly
+      links: object readOnly
+      sectionsUrl: { type: string, computed: "concat('https://graph.microsoft.com/v1.0/users/', item._ownerId, '/onenote/notebooks/', item.id, '/sections')" }
+    defaults:
+      isDefault: false
+      isShared: false
+      userRole: Owner
+      createdDateTime: ${now()}
+      lastModifiedDateTime: ${now()}
+      _ownerId: ${owner.id}
+      id: "${concat('1-', newid('guid'))}"
+      links: "${object('oneNoteClientUrl', object('href', concat('onenote:https://contoso-my.sharepoint.com/onenote/', replace(input.displayName, ' ', '%20'))), 'oneNoteWebUrl', object('href', concat('https://contoso-my.sharepoint.com/onenote/', replace(input.displayName, ' ', '%20'))))}"
+    hooks:
+      beforeCreate:
+        # Notebook names are unique per user (Graph: 409 Conflict).
+        - validate: "count(filter(query(concat('/users/', owner.id, '/onenote/notebooks')), 'tolower(x.displayName) eq tolower(input.displayName)')) eq 0"
+          status: 409
+          code: '20117'
+          message: "An item with this name already exists in this location."
+
+  onenoteSection:
+    odataType: '#microsoft.graph.onenoteSection'
+    open: true
+    properties:
+      id: string readOnly
+      displayName: { type: string, required: true }
+      isDefault: boolean readOnly
+      createdDateTime: datetime readOnly
+      lastModifiedDateTime: datetime readOnly
+      parentNotebook: object readOnly
+      pagesUrl: { type: string, computed: "concat('https://graph.microsoft.com/v1.0/users/', item._ownerId, '/onenote/sections/', item.id, '/pages')" }
+    defaults:
+      isDefault: false
+      createdDateTime: ${now()}
+      lastModifiedDateTime: ${now()}
+      _ownerId: ${owner.id}
+      id: "${concat('1-', newid('guid'))}"
+
+  onenotePage:
+    odataType: '#microsoft.graph.onenotePage'
+    open: true
+    properties:
+      id: string readOnly
+      title: string
+      createdDateTime: datetime readOnly
+      lastModifiedDateTime: datetime readOnly
+      contentUrl: { type: string, computed: "concat('https://graph.microsoft.com/v1.0/users/', item._ownerId, '/onenote/pages/', item.id, '/content')" }
+      parentSection: object readOnly
+      links: object readOnly
+      level: integer readOnly
+      order: integer readOnly
+    defaults:
+      createdDateTime: ${now()}
+      lastModifiedDateTime: ${now()}
+      level: 0
+      order: 0
+      _ownerId: ${owner.id}
+      id: "${concat('1-', newid('hex'), '!1-', newid('guid'))}"
+    hooks:
+      beforeCreate:
+        # Pages are created from HTML (Content-Type text/html or multipart/form-data), never from JSON.
+        - validate: "caller.isSystem eq true or item._html ne null"
+          status: 400
+          code: '20110'
+          message: "The request body must be HTML (Content-Type: text/html) or a multipart/form-data request with a 'Presentation' part."
+        - validate: "item.parentSection.id ne null"
+          status: 400
+          code: '20112'
+          message: "A page must be created in a section: POST /onenote/sections/{id}/pages."
+        - "set(links=object('oneNoteClientUrl', object('href', concat('onenote:https://contoso-my.sharepoint.com/onenote/page/', item.id)), 'oneNoteWebUrl', object('href', concat('https://contoso-my.sharepoint.com/onenote/page/', item.id))))"
+
+  # Deleting a Microsoft 365 group deletes its plans (and with them their buckets and tasks).
+  group:
+    hooks:
+      afterDelete:
+        - foreach: "filter(query('/planner/plans'), 'x.container.containerId eq item.id')"
+          as: p
+          do: "delete(entity=p)"
+
+programs:
+  todoTaskEnums:
+    - validate: "input.status eq null or contains(array('notStarted', 'inProgress', 'completed', 'waitingOnOthers', 'deferred'), input.status)"
+      status: 400
+      code: invalidRequest
+      message: "${concat('Invalid value ''', tostring(input.status), ''' for property ''status''.')}"
+    - validate: "input.importance eq null or contains(array('low', 'normal', 'high'), input.importance)"
+      status: 400
+      code: invalidRequest
+      message: "${concat('Invalid value ''', tostring(input.importance), ''' for property ''importance''.')}"
+  # Planner requires If-Match with the current ETag on PATCH/DELETE: missing or stale → 412 Precondition Failed.
+  # Both the weak form W/"…" (as returned in @odata.etag) and the quoted value are accepted.
+  plannerConcurrency:
+    - "let(ifMatch=header('If-Match'))"
+    - validate: "ifMatch ne null"
+      status: 412
+      code: PreconditionFailed
+      message: "The If-Match header must be specified for this kind of request."
+    - validate: "ifMatch eq '*' or replace(ifMatch, 'W/', '') eq replace(prop(item, '@odata.etag'), 'W/', '')"
+      status: 412
+      code: PreconditionFailed
+      message: "The request is out of date. Get the latest version of the resource and retry."
+    - set:
+        '@odata.etag': "${concat('W/\"', base64(newid('short')), '\"')}"
+  # Only the entity the DELETE addresses needs the ETag; cascaded deletes (plan → tasks, group → plans) do not.
+  plannerDeleteConcurrency:
+    - if: "request.method eq 'DELETE' and contains(request.path, item.id)"
+      then:
+        - "let(ifMatch=header('If-Match'))"
+        - validate: "ifMatch ne null"
+          status: 412
+          code: PreconditionFailed
+          message: "The If-Match header must be specified for this kind of request."
+        - validate: "ifMatch eq '*' or replace(ifMatch, 'W/', '') eq replace(prop(item, '@odata.etag'), 'W/', '')"
+          status: 412
+          code: PreconditionFailed
+          message: "The request is out of date. Get the latest version of the resource and retry."
+  # PATCH with `Prefer: return=representation` → 200 with the updated object (otherwise 204).
+  plannerRepresentation:
+    - "respond(status=200, body=item, when=contains(tolower(coalesce(header('Prefer'), '')), 'return=representation'))"
+  # Delegated callers only reach plans of groups they belong to (Graph: 403); apps by their Tasks.*.All role.
+  plannerGroupMember:
+    - validate: "caller.isAppOnly eq true or caller.isSystem eq true or contains(coalesce(plannerGroup._members, array()), caller.oid) or contains(coalesce(plannerGroup._owners, array()), caller.oid)"
+      status: 403
+      code: Forbidden
+      message: "You do not have the required permissions to access this item, or the item may not exist."
+  plannerAccess:
+    - "let(plannerPlan=route.plans)"
+    - "let(plannerPlan=get(concat('/planner/plans/', route.tasks.planId)), when=plannerPlan eq null and route.tasks ne null)"
+    - "let(plannerPlan=get(concat('/planner/plans/', route.buckets.planId)), when=plannerPlan eq null and route.buckets ne null)"
+    - if: "plannerPlan ne null"
+      then: "let(plannerGroup=get(concat('/groups/', plannerPlan.container.containerId))) | run(plannerGroupMember)"
+  # Open-type merge (plannerAssignments, plannerChecklistItems, plannerExternalReferences): `prev` + `patchObj` →
+  # `merged`; a key set to null is removed, other keys merge into the previous entry and get `stamp`.
+  openTypeMerge:
+    - "let(merged=object())"
+    - foreach: "keys(prev)"
+      as: k
+      do: "assign(merged=iif(has(patchObj, k), merged, merge(merged, object(k, prop(prev, k)))))"
+    - foreach: "keys(patchObj)"
+      as: k
+      do: "assign(merged=iif(prop(patchObj, k) eq null, merged, merge(merged, object(k, merge(coalesce(prop(prev, k), object()), prop(patchObj, k), stamp)))))"
+
+services:
+  graph:
+    resources:
+      planner:
+        permissions: planner
+        guard: "run(plannerAccess)"
+        children:
+          plans:
+            collection: plannerPlan
+            # Delegated callers see the plans of their groups only.
+            listWhere: "caller.isAppOnly eq true or caller.isSystem eq true or contains(coalesce(get(concat('/groups/', item.container.containerId))._members, array()), caller.oid) or contains(coalesce(get(concat('/groups/', item.container.containerId))._owners, array()), caller.oid)"
+            children:
+              buckets:
+                function:
+                  steps: "return(filter(query('/planner/buckets'), 'x.planId eq item.id'))"
+              tasks:
+                function:
+                  steps: "return(filter(query('/planner/tasks'), 'x.planId eq item.id'))"
+              details:
+                singleton: plannerPlanDetails
+          buckets:
+            collection: plannerBucket
+            children:
+              tasks:
+                function:
+                  steps: "return(filter(query('/planner/tasks'), 'x.bucketId eq item.id'))"
+          tasks:
+            collection: plannerTask
+            children:
+              details:
+                singleton: plannerTaskDetails
+      groups:
+        children:
+          planner:
+            permissions: planner
+            children:
+              plans:
+                function:
+                  steps:
+                    - "let(plannerGroup=item) | run(plannerGroupMember)"
+                    - "return(filter(query('/planner/plans'), 'x.container.containerId eq item.id'))"
+      users:
+        children:
+          planner:
+            permissions: planner
+            children:
+              tasks:
+                function:
+                  steps: "return(filter(query('/planner/tasks'), 'has(x.assignments, owner.id)'))"
+              plans:
+                function:
+                  steps: "return(filter(query('/planner/plans'), 'contains(coalesce(get(concat(''/groups/'', x.container.containerId))._members, array()), owner.id) or contains(coalesce(get(concat(''/groups/'', x.container.containerId))._owners, array()), owner.id)'))"
+          todo:
+            permissions: todo
+            children:
+              lists:
+                collection: todoTaskList
+                # GET /me/todo/lists/delta
+                delta: true
+                children:
+                  tasks:
+                    collection: todoTask
+                    orderBy: createdDateTime desc
+                    # GET /me/todo/lists/{id}/tasks/delta
+                    delta: true
+                    children:
+                      checklistItems:
+                        collection: checklistItem
+                        orderBy: createdDateTime
+                      linkedResources:
+                        collection: linkedResource
+          onenote:
+            permissions: notes
+            children:
+              notebooks:
+                collection: notebook
+                orderBy: displayName
+                # Graph has no update/delete for notebooks (or sections).
+                deny: [PATCH, DELETE]
+                children:
+                  # Sections live flat under /onenote/sections; a notebook's sections are a view of them.
+                  sections:
+                    view:
+                      type: onenoteSection
+                      source: ../../sections
+                      where: item.parentNotebook.id eq parent.id
+                      defaults:
+                        parentNotebook: "${object('id', parent.id, 'displayName', parent.displayName, 'self', concat('https://graph.microsoft.com/v1.0/users/', parent._ownerId, '/onenote/notebooks/', parent.id))}"
+                    children:
+                      pages:
+                        view:
+                          type: onenotePage
+                          source: ../../pages
+                          where: item.parentSection.id eq parent.id
+                          defaults:
+                            parentSection: "${object('id', parent.id, 'displayName', parent.displayName)}"
+                        requestBody:
+                          text/html: "object('title', iif(contains(rawBody, '<title>'), first(split(last(split(rawBody, '<title>')), '</title>')), ''), '_html', rawBody)"
+              sections:
+                collection: onenoteSection
+                orderBy: displayName
+                # Sections are created in a notebook (POST /onenote/notebooks/{id}/sections); no update/delete API.
+                deny: [POST, PATCH, DELETE]
+                children:
+                  # POST /onenote/sections/{id}/pages with Content-Type text/html creates a page (title from <title>).
+                  pages:
+                    view:
+                      type: onenotePage
+                      source: ../../pages
+                      where: item.parentSection.id eq parent.id
+                      defaults:
+                        parentSection: "${object('id', parent.id, 'displayName', parent.displayName)}"
+                    requestBody:
+                      text/html: "object('title', iif(contains(rawBody, '<title>'), first(split(last(split(rawBody, '<title>')), '</title>')), ''), '_html', rawBody)"
+              pages:
+                collection: onenotePage
+                orderBy: lastModifiedDateTime desc
+                children:
+                  content:
+                    media:
+                      expression: "coalesce(item._html, '')"
+                      contentType: text/html

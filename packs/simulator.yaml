@@ -1,0 +1,57 @@
+# GraphSimulator manifest: everything the simulator does is declared by the files below.
+# Files merge in include order: objects merge, arrays concatenate, scalars are replaced; so later packs extend
+# earlier ones (add children, hooks, seed steps). A file's own content merges before the files it includes; what a
+# per-run manifest wants to change in the packs it includes goes under `overrides:`, which merges after them.
+# Business logic is DSL: YAML step lists and/or `|` pipe strings,
+# compiled once at load into Kleisli arrows (a failing/halting stage short-circuits the chain).
+apiVersion: graphsimulator/v1
+kind: Simulation
+
+tenant:
+  id: b4c1e8a2-6f3d-4e5a-9c7b-2d8f1a0e3c5b
+  domain: contoso.onmicrosoft.com
+  displayName: Contoso
+
+settings:
+  auth:
+    # A request without Authorization is a 401, as on the real services. false runs such requests as defaultUser with
+    # full access instead (handy for curl; nothing an application under test should lean on).
+    # Requests WITH a bearer token are authorized by its scp/roles (delegated/app permissions) and RBAC.
+    requireToken: true
+    defaultUser: 6e7b768e-07e2-4810-8459-485f84f8f204
+    acceptUnsignedTokens: true     # dev tokens (alg none / foreign signature) are decoded claims-only
+    validateLifetime: true
+    validateAudience: true
+    enforcePermissions: true
+  workiq:
+    allowMutations: false          # tenant policy: Work IQ create/update/delete/do_action blocked by default
+  copilot:
+    maxRetrievalResults: 25
+    # The service plan a user needs for the Copilot APIs: M365_COPILOT_BUSINESS_CHAT ("Microsoft Copilot with
+    # Graph-grounded chat"), part of the Microsoft 365 Copilot licence. null switches the licence check off.
+    licensePlan: 3f30311c-6b1e-48a4-ab79-725b469da960
+
+include:
+  - graph/directory.yaml
+  - graph/rolemanagement.yaml
+  - graph/mail.yaml
+  - graph/calendar.yaml
+  - graph/contacts.yaml
+  - graph/files.yaml
+  - graph/sites.yaml
+  - graph/teams.yaml
+  - graph/tasks.yaml
+  - graph/search.yaml
+  - identity.yaml
+  - copilot.yaml
+  - workiq.yaml
+  - azure.yaml
+  - azure-dataplane.yaml
+  - azure-cli.yaml
+  - powerplatform.yaml
+  - dataverse.yaml
+  - powerapps.yaml
+  - copilotstudio.yaml
+  - seed.yaml
+  - teams-bots.yaml
+  - agents.yaml

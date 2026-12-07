@@ -1,0 +1,382 @@
+# Microsoft Teams as a bot channel (Bot Framework / Microsoft 365 Agents SDK / Teams SDK), on top of the Graph Teams
+# pack. Real, unmodified bots work against it through Dev Proxy:
+#   1. A persona posts in Teams (Graph). The `teams-bot-channel` agent turns the chatMessage into a Bot Framework
+#      Activity and POSTs it to the bot's messaging endpoint (Azure Bot resource, ARM) with a channel token
+#      (iss https://api.botframework.com, aud = bot app id, serviceurl claim) signed by the key published at
+#      login.botframework.com/v1/.well-known/keys.
+#   2. The bot gets a client-credentials token from Entra (scope https://api.botframework.com/.default) and calls the
+#      Bot Connector at the activity's serviceUrl; `services.botconnector.operations` turn its activities into
+#      chatMessages from the bot (from.application, applicationIdentityType bot).
+# Delivery rules (Teams): personal chat → every message; group chat / channel → only messages that @mention the bot;
+# never a bot's own (or any bot's) messages. Installing the app sends conversationUpdate + installationUpdate.
+# Spec with sources: .tools/specs/teams-bot-channel.md.
+
+settings:
+  teams:
+    serviceUrl: https://smba.trafficmanager.net/teams/   # canonical: lowercase host, trailing slash
+  outbound:
+    allowedHosts: [localhost, 127.0.0.1, '::1']          # bot messaging endpoints the channel may call
+    timeoutSeconds: 15
+
+identity:
+  tenantAliases: [botframework.com, d6d49420-f39b-4df7-a1dc-d59a935871db]   # multi-tenant bot token authority
+
+services:
+  botframeworkLogin:
+    protocol: botframework-openid
+    hosts: [login.botframework.com]
+    endorsements: [msteams]
+
+  botconnector:
+    protocol: botconnector
+    hosts: [smba.trafficmanager.net, smba.infra.gcc.teams.microsoft.com, smba.infra.gov.teams.microsoft.us, smba.infra.dod.teams.microsoft.us]
+    audiences: ['https://api.botframework.com']
+    # Program variables: bot { appId, tenantId }, serviceUrl, conversationId, activityId, memberId, teamId,
+    # activity (request body), query. Answer with respond/return; validate → ErrorResponse { error: { code, message } }.
+    operations:
+      sendToConversation:
+        steps:
+          - run: botConversation
+          - "let(rootId=coalesce(conv.rootId, activity.replyToId))"
+          - run: botPostActivity
+      replyToActivity:
+        steps:
+          - run: botConversation
+          - "let(rootId=coalesce(conv.rootId, activityId))"
+          - run: botPostActivity
+      updateActivity:
+        steps:
+          - run: botConversation
+          - run: botFindMessage
+          - "let(rendered=teamshtml(coalesce(activity.text, ''), coalesce(activity.entities, array())))"
+          - "update(at=messagePath, set=object('body', object('contentType', 'html', 'content', rendered.html), 'mentions', mapitems(rendered.mentions, 'object(''id'', m.id, ''mentionText'', m.mentionText, ''mentioned'', iif(startswith(coalesce(m.mentioned.id, ''''), ''28:''), object(''application'', object(''id'', substring(m.mentioned.id, 3), ''displayName'', m.mentioned.name, ''applicationIdentityType'', ''bot'')), object(''user'', object(''id'', coalesce(m.mentioned.aadObjectId, teamsidvalue(m.mentioned.id)), ''displayName'', m.mentioned.name, ''userIdentityType'', ''aadUser''))))', 'm'), 'lastModifiedDateTime', now(), 'lastEditedDateTime', now()))"
+          - "respond(status=200, body=object('id', activityId))"
+      deleteActivity:
+        steps:
+          - run: botConversation
+          - run: botFindMessage
+          # Teams soft-deletes; the connector answers 200 (the Agents SDK rejects 204).
+          - "update(at=messagePath, set=object('deletedDateTime', now(), 'body', object('contentType', 'text', 'content', '')))"
+      getConversationMembers:
+        steps:
+          - run: botConversation
+          - run: botMembers
+          - "respond(status=200, body=members)"
+      getActivityMembers:
+        steps:
+          - run: botConversation
+          - run: botMembers
+          - "respond(status=200, body=members)"
+      getConversationMember:
+        steps:
+          - run: botConversation
+          - run: botMembers
+          - "let(member=first(filter(members, 'x.id eq memberId or x.aadObjectId eq memberId or x.userPrincipalName eq memberId')))"
+          - validate: "member ne null"
+            status: 404
+            code: MemberNotFoundInConversation
+            message: "The member was not found in the conversation."
+          - "respond(status=200, body=member)"
+      getConversationPagedMembers:
+        steps:
+          - run: botConversation
+          - run: botMembers
+          - "let(size=int(coalesce(query.pageSize, '100')), start=int(coalesce(query.continuationToken, '0')))"
+          - "respond(status=200, body=object('members', take(skipitems(members, start), size), 'continuationToken', iif(start add size lt count(members), tostring(start add size), null)))"
+      fetchTeamDetails:
+        steps:
+          - run: botTeam
+          - "respond(status=200, body=object('id', general.id, 'name', team.displayName, 'aadGroupId', team.id, 'tenantId', tenant.id, 'type', 'standard', 'channelCount', count(channels), 'memberCount', count(coalesce(get(concat('/groups/', team.id))._members, array()))))"
+      fetchChannelList:
+        steps:
+          - run: botTeam
+          - "respond(status=200, body=object('conversations', mapitems(channels, 'object(''id'', c.id, ''name'', iif(c._isGeneral eq true, null, c.displayName), ''type'', ''standard'')', 'c')))"
+      createConversation:
+        steps:
+          # Proactive 1:1: the user must have the app installed (its chat with the bot exists).
+          - "let(target=first(coalesce(activity.members, array())))"
+          - "let(userId=iif(target ne null, coalesce(target.aadObjectId, teamsidvalue(target.id), target.id), null))"
+          - if: "activity.isGroup ne true"
+            then:
+              - validate: "userId ne null"
+                status: 400
+                code: BadArgument
+                message: "ConversationParameters.members must contain the user."
+              - "let(chat=lookup('/chats', 'id', concat('19:', userId, '_', bot.appId, '@unq.gbl.spaces')))"
+              - validate: "chat ne null"
+                status: 403
+                code: Forbidden
+                message: "The bot is not installed for this user (install the app in personal scope first)."
+              - "respond(status=201, body=object('id', teamsid('a:', chat.id), 'serviceUrl', serviceUrl))"
+          # New channel thread: channelData.channel.id + the first activity.
+          - "let(conversationId=coalesce(activity.channelData.channel.id, ''))"
+          - run: botConversation
+          - validate: "conv.channel ne null and activity.activity ne null"
+            status: 400
+            code: BadArgument
+            message: "Group conversations need channelData.channel.id and an activity."
+          - "let(activity=activity.activity, rootId=null)"
+          - run: botPostActivity
+      getConversations:
+        steps: "respond(status=200, body=object('conversations', array(), 'continuationToken', null))"
+
+programs:
+  # conversationId → conv { kind, chat | channel + team, rootId }. 404 unknown, 403 when the bot is not in that
+  # conversation (personal chat, chat installation or team installation).
+  botConversation:
+    - "let(parts=split(conversationId, ';messageid='))"
+    - "let(baseId=first(parts))"
+    - "let(rootId=iif(count(parts) gt 1, last(parts), null))"
+    - "let(chat=lookup('/chats', 'id', iif(startswith(baseId, 'a:'), teamsidvalue(baseId), baseId)))"
+    - "let(channel=iif(chat eq null, first(filter(flatten(mapitems(query('/teams'), 'query(concat(''/teams/'', t.id, ''/channels''))', 't')), 'x.id eq baseId')), null))"
+    - validate: "chat ne null or channel ne null"
+      status: 404
+      code: ConversationNotFound
+      message: "${concat('Conversation ', conversationId, ' was not found.')}"
+    - "let(team=iif(channel ne null, lookup('/teams', 'id', channel._teamId), null))"
+    - if: "chat ne null"
+      then:
+        - "let(installed=chat._botAppId eq bot.appId or count(filter(query(concat('/chats/', chat.id, '/installedApps')), 'x._botId eq bot.appId')) gt 0)"
+      else:
+        - "let(installed=count(filter(query(concat('/teams/', team.id, '/installedApps')), 'x._botId eq bot.appId')) gt 0)"
+    - validate: "installed"
+      status: 403
+      code: BotNotInConversationRoster
+      message: "The bot is not part of the conversation roster."
+    - "let(conv=object('kind', iif(chat ne null, 'chat', 'channel'), 'chat', chat, 'channel', channel, 'team', team, 'rootId', rootId))"
+    - "let(botApp=first(filter(query('/appCatalogs/teamsApps'), 'x._botId eq bot.appId')))"
+    - "let(botName=coalesce(botApp.displayName, 'Bot'))"
+
+  # Persists a message activity from the bot (typing etc. are acknowledged, not stored). In: activity, conv, rootId.
+  botPostActivity:
+    - if: "coalesce(activity.type, 'message') ne 'message'"
+      then:
+        - "log(concat('botconnector: ', bot.appId, ' sent ', activity.type, ' (not persisted)'))"
+        - "respond(status=201, body=object('id', teamsmessageid()))"
+    - "let(rendered=teamshtml(coalesce(activity.text, ''), coalesce(activity.entities, array())))"
+    - let:
+        message: "${object('body', object('contentType', 'html', 'content', rendered.html), 'from', object('application', object('id', bot.appId, 'displayName', botName, 'applicationIdentityType', 'bot'), 'user', null, 'device', null), 'mentions', mapitems(rendered.mentions, 'object(''id'', m.id, ''mentionText'', m.mentionText, ''mentioned'', iif(startswith(coalesce(m.mentioned.id, ''''), ''28:''), object(''application'', object(''id'', substring(m.mentioned.id, 3), ''displayName'', m.mentioned.name, ''applicationIdentityType'', ''bot'')), object(''user'', object(''id'', coalesce(m.mentioned.aadObjectId, teamsidvalue(m.mentioned.id)), ''displayName'', m.mentioned.name, ''userIdentityType'', ''aadUser''))))', 'm'), 'attachments', mapitems(filter(coalesce(activity.attachments, array()), 'x.contentType ne ''text/html'''), 'object(''id'', newid(''guid''), ''contentType'', a.contentType, ''content'', iif(a.content ne null, tojson(a.content), null), ''contentUrl'', a.contentUrl, ''name'', a.name)', 'a'), 'summary', activity.summary, 'importance', coalesce(activity.importance, 'normal'))}"
+    - if: "conv.kind eq 'chat'"
+      then:
+        # Chats have no threads: a reply is a new message in the chat.
+        - "create(in=concat('/chats/', conv.chat.id, '/messages'), value=message, as='created')"
+      else:
+        - if: "rootId ne null and lookup(concat('/teams/', conv.team.id, '/channels/', conv.channel.id, '/messages'), 'id', rootId) ne null"
+          then:
+            - "create(in=concat('/teams/', conv.team.id, '/channels/', conv.channel.id, '/messages/', rootId, '/replies'), value=message, as='created')"
+          else:
+            - "create(in=concat('/teams/', conv.team.id, '/channels/', conv.channel.id, '/messages'), value=message, as='created')"
+    - "respond(status=201, body=iif(conv.kind eq 'channel' and rootId eq null, object('id', created.id, 'activityId', created.id), object('id', created.id)))"
+
+  # activityId (+ conv) → messagePath of a message the bot itself posted (404 / 403 otherwise).
+  botFindMessage:
+    - "let(messagePath=null)"
+    - if: "conv.kind eq 'chat'"
+      then:
+        - "let(messagePath=concat('/chats/', conv.chat.id, '/messages/', activityId))"
+      else:
+        - "let(channelPath=concat('/teams/', conv.team.id, '/channels/', conv.channel.id, '/messages'))"
+        - "let(messagePath=iif(conv.rootId ne null and conv.rootId ne activityId, concat(channelPath, '/', conv.rootId, '/replies/', activityId), concat(channelPath, '/', activityId)))"
+    - "let(found=get(messagePath))"
+    - validate: "found ne null"
+      status: 404
+      code: ActivityNotFoundInConversation
+      message: "The activity was not found in the conversation."
+    - validate: "found.from.application.id eq bot.appId"
+      status: 403
+      code: Forbidden
+      message: "A bot can only update or delete its own messages."
+
+  # conv → members: ChannelAccounts (TeamsChannelAccount fields) of the chat members or the team's members.
+  botMembers:
+    - "let(memberIds=iif(conv.kind eq 'chat', coalesce(conv.chat._memberIds, array()), distinct(append(coalesce(get(concat('/groups/', conv.team.id))._members, array()), coalesce(get(concat('/groups/', conv.team.id))._owners, array())))))"
+    - "let(members=mapitems(filter(query('/users'), 'contains(memberIds, x.id)'), 'object(''id'', teamsid(''29:'', u.id), ''name'', u.displayName, ''aadObjectId'', u.id, ''givenName'', u.givenName, ''surname'', u.surname, ''email'', u.mail, ''userPrincipalName'', u.userPrincipalName, ''tenantId'', tenant.id, ''userRole'', ''user'')', 'u'))"
+
+  # teamId (General channel thread id or the team's group id) → team, general, channels.
+  botTeam:
+    - "let(team=lookup('/teams', 'id', teamId))"
+    - if: "team eq null"
+      then:
+        - "let(general=first(filter(flatten(mapitems(query('/teams'), 'query(concat(''/teams/'', t.id, ''/channels''))', 't')), 'x.id eq teamId and x._isGeneral eq true')))"
+        - "let(team=iif(general ne null, lookup('/teams', 'id', general._teamId), null))"
+    - validate: "team ne null"
+      status: 404
+      code: TeamNotFound
+      message: "${concat('Team ', teamId, ' was not found.')}"
+    - validate: "count(filter(query(concat('/teams/', team.id, '/installedApps')), 'x._botId eq bot.appId')) gt 0"
+      status: 403
+      code: BotNotInConversationRoster
+      message: "The bot is not installed in this team."
+    - "let(channels=query(concat('/teams/', team.id, '/channels')))"
+    - "let(general=first(filter(channels, 'x._isGeneral eq true')))"
+
+  # Activity for a new chatMessage (item) → activities. Needs botAccount, serviceUrl.
+  teamsMessageActivities:
+    - "let(isHtml=tolower(coalesce(item.body.contentType, 'text')) eq 'html')"
+    - "let(text=iif(isHtml, teamstext(coalesce(item.body.content, '')), coalesce(item.body.content, '')))"
+    - "let(mentionEntities=mapitems(coalesce(item.mentions, array()), 'object(''type'', ''mention'', ''text'', concat(''<at>'', m.mentionText, ''</at>''), ''mentioned'', iif(m.mentioned.application ne null, object(''id'', concat(''28:'', m.mentioned.application.id), ''name'', m.mentioned.application.displayName), object(''id'', teamsid(''29:'', m.mentioned.user.id), ''name'', m.mentioned.user.displayName, ''aadObjectId'', m.mentioned.user.id)))', 'm'))"
+    - "let(fromAccount=object('id', teamsid('29:', item.from.user.id), 'name', item.from.user.displayName, 'aadObjectId', item.from.user.id))"
+    - if: "item.chatId ne null"
+      then:
+        - "let(chat=lookup('/chats', 'id', item.chatId))"
+        - "let(conversation=iif(chat._botAppId ne null, object('conversationType', 'personal', 'tenantId', tenant.id, 'id', teamsid('a:', chat.id)), object('isGroup', true, 'conversationType', 'groupChat', 'tenantId', tenant.id, 'id', chat.id, 'name', chat.topic)))"
+        - "let(channelData=object('tenant', object('id', tenant.id)))"
+      else:
+        - "let(team=lookup('/teams', 'id', item.channelIdentity.teamId))"
+        - "let(channels=query(concat('/teams/', team.id, '/channels')))"
+        - "let(channel=first(filter(channels, 'x.id eq item.channelIdentity.channelId')), general=first(filter(channels, 'x._isGeneral eq true')))"
+        - "let(conversation=object('isGroup', true, 'conversationType', 'channel', 'tenantId', tenant.id, 'id', concat(channel.id, ';messageid=', coalesce(item.replyToId, item.id))))"
+        - "let(channelData=object('teamsChannelId', channel.id, 'teamsTeamId', general.id, 'channel', object('id', channel.id, 'name', channel.displayName), 'team', object('id', general.id, 'name', team.displayName, 'aadGroupId', team.id), 'tenant', object('id', tenant.id)))"
+    - "let(activities=array(object('type', 'message', 'id', item.id, 'timestamp', item.createdDateTime, 'localTimestamp', item.createdDateTime, 'serviceUrl', serviceUrl, 'channelId', 'msteams', 'from', fromAccount, 'conversation', conversation, 'recipient', botAccount, 'textFormat', 'plain', 'text', text, 'attachments', iif(isHtml, array(object('contentType', 'text/html', 'content', item.body.content)), array()), 'entities', append(mentionEntities, object('type', 'clientInfo', 'locale', 'en-US', 'country', 'US', 'platform', 'Web', 'timezone', 'Europe/Berlin')), 'channelData', channelData, 'locale', 'en-US', 'localTimezone', 'Europe/Berlin')))"
+
+  # Activities for a new installation (item): conversationUpdate (membersAdded) + installationUpdate (add).
+  teamsInstallActivities:
+    - "let(installer=lookup('/users', 'id', change.actor))"
+    - "let(installerAccount=iif(installer ne null, object('id', teamsid('29:', installer.id), 'name', installer.displayName, 'aadObjectId', installer.id), object('id', teamsid('29:', 'system'))))"
+    - "let(channelData=object('tenant', object('id', tenant.id)), membersAdded=array(object('id', botAccount.id)))"
+    - if: "item._scope eq 'personal'"
+      then:
+        - "let(conversation=object('conversationType', 'personal', 'tenantId', tenant.id, 'id', teamsid('a:', item._chatId)), membersAdded=array(object('id', botAccount.id), installerAccount))"
+    - if: "item._scope eq 'groupChat'"
+      then:
+        - "let(chat=lookup('/chats', 'id', item._scopeId))"
+        - "let(conversation=object('isGroup', true, 'conversationType', 'groupChat', 'tenantId', tenant.id, 'id', chat.id, 'name', chat.topic))"
+    - if: "item._scope eq 'team'"
+      then:
+        - "let(team=lookup('/teams', 'id', item._scopeId))"
+        - "let(general=first(filter(query(concat('/teams/', team.id, '/channels')), 'x._isGeneral eq true')))"
+        - "let(conversation=object('isGroup', true, 'conversationType', 'channel', 'tenantId', tenant.id, 'id', general.id))"
+        - "let(channelData=object('settings', object('selectedChannel', object('id', general.id)), 'team', object('id', general.id, 'name', team.displayName, 'aadGroupId', team.id), 'tenant', object('id', tenant.id), 'eventType', 'teamMemberAdded'))"
+    - "let(envelope=object('timestamp', utcnow(), 'serviceUrl', serviceUrl, 'channelId', 'msteams', 'from', installerAccount, 'conversation', conversation, 'recipient', botAccount, 'channelData', channelData, 'locale', 'en-US'))"
+    - "let(activities=array(merge(envelope, object('type', 'conversationUpdate', 'id', concat('f:', newid('guid')), 'membersAdded', membersAdded)), merge(envelope, object('type', 'installationUpdate', 'id', concat('f:', newid('guid')), 'action', 'add'))))"
+
+agents:
+  # Teams' side of every bot in the org app catalog: delivers activities to the bot's messaging endpoint.
+  teams-bot-channel:
+    description: Delivers Teams activities (messages, installs) to the bot of each catalog app, like Azure Bot Service.
+    for: /appCatalogs/teamsApps
+    where: "item._botId ne null"
+    scopes: [AppCatalog.Read.All]
+    on:
+      - created: chatMessage
+        mine: false
+        where: >-
+          item.from.user.id ne null and item.deletedDateTime eq null and (
+            (item.chatId ne null and (
+              lookup('/chats', 'id', item.chatId)._botAppId eq self._botId
+              or (count(filter(coalesce(item.mentions, array()), 'x.mentioned.application.id eq self._botId')) gt 0
+                  and count(filter(query(concat('/chats/', item.chatId, '/installedApps')), 'x._appId eq self.id')) gt 0)))
+            or (item.chatId eq null and item.channelIdentity ne null
+              and count(filter(coalesce(item.mentions, array()), 'x.mentioned.application.id eq self._botId')) gt 0
+              and count(filter(query(concat('/teams/', item.channelIdentity.teamId, '/installedApps')), 'x._appId eq self.id')) gt 0))
+      - created: teamsAppInstallation
+        mine: false
+        where: "item._appId eq self.id"
+    steps:
+      - "let(botId=self._botId, serviceUrl=coalesce(settings.teams.serviceUrl, 'https://smba.trafficmanager.net/teams/'))"
+      - "let(botAccount=object('id', concat('28:', botId), 'name', self.displayName))"
+      # The Azure Bot (ARM Microsoft.BotService/botServices) registered for the app id, with Teams enabled.
+      - "let(registration=first(filter(armresources('Microsoft.BotService/botServices'), 'x.properties.msaAppId eq botId')))"
+      - validate: "registration ne null and registration.properties.endpoint ne null"
+        status: 424
+        code: BotNotRegistered
+        message: "${concat('No Azure Bot with msaAppId ', botId, ' and a messaging endpoint.')}"
+      - validate: "count(filter(armresources('Microsoft.BotService/botServices/channels'), 'startswith(tolower(x.id), tolower(registration.id)) and x.properties.channelName eq ''MsTeamsChannel'' and x.properties.properties.isEnabled ne false')) gt 0"
+        status: 424
+        code: ChannelNotEnabled
+        message: "${concat('The Microsoft Teams channel is not enabled on ', registration.name, '.')}"
+      - if: "change.type eq 'chatMessage'"
+        then:
+          - run: teamsMessageActivities
+        else:
+          - run: teamsInstallActivities
+      - foreach: "activities"
+        as: activity
+        do:
+          - http:
+              method: POST
+              url: "${registration.properties.endpoint}"
+              headers:
+                Authorization: "${concat('Bearer ', botframeworktoken(botId, serviceUrl))}"
+              body: "${activity}"
+            as: delivery
+          - log: "${concat('teams → ', self.displayName, ': ', activity.type, ' ', coalesce(activity.id, ''), ' -> HTTP ', tostring(delivery.status), iif(delivery.error ne null, concat(' (', delivery.error, ')'), ''))}"
+
+  # A persona in Teams: Adele answers 1:1 chats and @mentions in her group chats, as herself.
+  adele-teams:
+    description: Adele Vance replies in Teams when someone writes to her 1:1 or @mentions her.
+    for: /users
+    where: "item.mail eq 'adele@contoso.com'"
+    scopes: [User.Read, Chat.ReadWrite, ChatMessage.Send]
+    on:
+      created: chatMessage
+      mine: false
+      where: >-
+        item.from.user.id ne null and item.from.user.id ne self.id and item.chatId ne null
+        and contains(lookup('/chats', 'id', item.chatId)._memberIds, self.id)
+        and lookup('/chats', 'id', item.chatId)._botAppId eq null
+        and (lookup('/chats', 'id', item.chatId).chatType eq 'oneOnOne'
+             or count(filter(coalesce(item.mentions, array()), 'x.mentioned.user.id eq self.id')) gt 0)
+    steps:
+      - request:
+          method: POST
+          path: "${concat('/chats/', item.chatId, '/messages')}"
+          body:
+            body:
+              contentType: html
+              content: "${concat('<p>Thanks ', first(split(coalesce(item.from.user.displayName, 'there'), ' ')), ', got it. I will look at &quot;', htmlencode(substring(teamstext(coalesce(item.body.content, '')), 0, 60)), '&quot; and get back to you today.</p>')}"
+        as: posted
+
+seed:
+  # ------------------------------------------------------------ Echo Bot: Entra app, Azure Bot, Teams app
+  - "create(in='/servicePrincipals', value=object('id', 'f2c1b0a3-0000-4000-8000-0000000000b0', 'appId', 'b0f1a7e2-5c3d-4e6f-8a9b-0c1d2e3f4a5b', 'displayName', 'Bot Framework (simulated resource)', 'servicePrincipalNames', array('https://api.botframework.com', 'https://api.botframework.com/')))"
+  - "create(in='/applications', value=object('id', 'a0b0e0c0-0000-4000-8000-0000000000b1', 'appId', '5f0c3b7e-8a41-4d2c-9e6b-1a7d2c4e8f90', 'displayName', 'Echo Bot', 'signInAudience', 'AzureADMyOrg', '_secrets', array('sim-echo-bot-secret')))"
+  - "create(in='/servicePrincipals', value=object('id', 'c0b0e0c0-0000-4000-8000-0000000000b1', 'appId', '5f0c3b7e-8a41-4d2c-9e6b-1a7d2c4e8f90', 'displayName', 'Echo Bot'))"
+  - "create(in='/appCatalogs/teamsApps', value=object('id', '0d8c6b1e-3f2a-4b5c-9d7e-8f1a2b3c4d5e', 'externalId', 'contoso-echo-bot', 'displayName', 'Echo Bot', 'distributionMethod', 'organization', '_botId', '5f0c3b7e-8a41-4d2c-9e6b-1a7d2c4e8f90'), as='echoApp')"
+  - "create(in='/appCatalogs/teamsApps/${echoApp.id}/appDefinitions', value=object('id', 'MGQ4YzZiMWUjMS4wLjAjUHVibGlzaGVk', 'displayName', 'Echo Bot', 'version', '1.0.0', 'shortDescription', 'Echoes what you say (Microsoft 365 Agents SDK sample).', 'bot', object('id', '5f0c3b7e-8a41-4d2c-9e6b-1a7d2c4e8f90')))"
+  # Installed for Megan (her 1:1 chat with the bot), in a group chat and in the Sales and Marketing team.
+  - "create(in='/users/6e7b768e-07e2-4810-8459-485f84f8f204/teamwork/installedApps', value=object('teamsApp@odata.bind', concat('https://graph.microsoft.com/v1.0/appCatalogs/teamsApps/', echoApp.id)))"
+  - "create(in='/chats', value=object('chatType', 'group', 'topic', 'Launch prep', 'members', array(object('userId', '6e7b768e-07e2-4810-8459-485f84f8f204'), object('userId', '87d349ed-44d7-43e1-9a83-5f2406dee5bd'), object('userId', '4782e723-f4f4-4af3-a76e-25e3bab0d896'))), as='launchChat')"
+  - "create(in='/chats/${launchChat.id}/messages', value=object('body', object('contentType', 'text', 'content', 'Kick-off for the retail launch prep. Echo Bot is in here too: @mention it to try it.'), 'from', object('user', object('id', '6e7b768e-07e2-4810-8459-485f84f8f204', 'displayName', 'Megan Bowen', 'userIdentityType', 'aadUser'))))"
+  - "create(in='/chats/${launchChat.id}/installedApps', value=object('teamsApp@odata.bind', concat('https://graph.microsoft.com/v1.0/appCatalogs/teamsApps/', echoApp.id)))"
+  - "create(in='/teams/b320ee12-b1cd-4cca-b648-a437be61c5cd/installedApps', value=object('teamsApp@odata.bind', concat('https://graph.microsoft.com/v1.0/appCatalogs/teamsApps/', echoApp.id)))"
+
+azure:
+  providers:
+    Microsoft.BotService:
+      resourceTypes:
+        botServices:
+          apiVersions: [2022-09-15, 2023-09-15-preview]
+          defaults:
+            location: global
+            kind: azurebot
+            sku: { name: F0 }
+            properties:
+              msaAppType: SingleTenant
+              msaAppTenantId: ${tenant.id}
+              enabledChannels: [webchat, directline]
+              isStreamingSupported: false
+              publicNetworkAccess: Enabled
+        botServices/channels:
+          apiVersions: [2022-09-15, 2023-09-15-preview]
+          defaults:
+            location: global
+  seed:
+    - id: /subscriptions/9f1c2d3e-4b5a-6789-0abc-def123456789/resourceGroups/rg-contoso-prod/providers/Microsoft.BotService/botServices/echo-bot-contoso
+      body:
+        location: global
+        kind: azurebot
+        sku: { name: F0 }
+        properties:
+          displayName: Echo Bot
+          endpoint: http://localhost:3978/api/messages
+          msaAppId: 5f0c3b7e-8a41-4d2c-9e6b-1a7d2c4e8f90
+          msaAppType: SingleTenant
+          msaAppTenantId: b4c1e8a2-6f3d-4e5a-9c7b-2d8f1a0e3c5b
+          enabledChannels: [webchat, directline, msteams]
+    - id: /subscriptions/9f1c2d3e-4b5a-6789-0abc-def123456789/resourceGroups/rg-contoso-prod/providers/Microsoft.BotService/botServices/echo-bot-contoso/channels/MsTeamsChannel
+      body:
+        location: global
+        properties:
+          channelName: MsTeamsChannel
+          properties: { isEnabled: true, acceptedTerms: true }

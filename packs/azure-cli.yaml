@@ -1,0 +1,45 @@
+# Azure CLI release metadata: https://azcliprod.blob.core.windows.net/cli/{package}/pyproject.toml (setup.py as the
+# fallback). The Azure CLI reads it when it starts with a configuration folder that has no version cache yet
+# (azure.cli.core.util.handle_version_update -> get_cached_latest_versions): a HEAD on /cli to see whether the storage
+# is reachable, then, for azure-cli-core and azure-cli-telemetry, the line `version = "x.y.z"` of pyproject.toml or
+# `VERSION = "x.y.z"` of setup.py. Every harness signs in with a fresh configuration folder, so each run asks once.
+# undocumented: the layout is taken from the Azure CLI's own source (azure-cli-core 2.8x, util.py,
+# AME_STORAGE_BASE_URL, get_latest_version_from_ame_storage); Microsoft publishes no contract for this storage.
+# Without this pack the network fence answers these requests with 502 and the CLI carries on without the versions.
+settings:
+  azureCli:
+    # What the release storage calls the newest versions. The CLI compares them with its own only for `az version`
+    # and `az upgrade`; nothing else depends on them.
+    version: 2.94.0
+    telemetryVersion: 1.1.0
+
+types:
+  azCliRelease:
+    open: true
+    key: name
+
+services:
+  azureCliReleases:
+    hosts: [azcliprod.blob.core.windows.net]
+    requireToken: false
+    annotations: false
+    resources:
+      cli:
+        collection: azCliRelease
+        keys: [name]
+        deny: [POST, PATCH, PUT, DELETE]
+        notFound: { code: BlobNotFound, message: "The specified blob does not exist." }
+        children:
+          pyproject.toml:
+            function:
+              steps:
+                - "respond(status=200, contentType='text/plain; charset=utf-8', body=concat('[project]\nname = \"', item.name, '\"\nversion = \"', item.version, '\"\n'))"
+          setup.py:
+            function:
+              steps:
+                - "respond(status=200, contentType='text/plain; charset=utf-8', body=concat('VERSION = \"', item.version, '\"\n'))"
+
+seed:
+  - "create(in='azureCliReleases:/cli', value=object('name', 'azure-cli', 'version', settings.azureCli.version))"
+  - "create(in='azureCliReleases:/cli', value=object('name', 'azure-cli-core', 'version', settings.azureCli.version))"
+  - "create(in='azureCliReleases:/cli', value=object('name', 'azure-cli-telemetry', 'version', settings.azureCli.telemetryVersion))"

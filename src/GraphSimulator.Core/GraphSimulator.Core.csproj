@@ -1,0 +1,24 @@
+﻿<Project Sdk="Microsoft.NET.Sdk">
+
+  <!--
+    Host-agnostic simulation engine: YAML DSL (model, business rules, seed), generic resource
+    store, URL AST + visitors, OData writer, auth/permission evaluation, module extension points.
+    No Dev Proxy dependency: unit-testable and hostable elsewhere.
+  -->
+  <PropertyGroup>
+    <TargetFramework>net11.0</TargetFramework>
+    <RootNamespace>GraphSimulator.Core</RootNamespace>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <!-- Same version Dev Proxy 4.1 ships; the plugin load context keeps our copy private anyway. -->
+    <PackageReference Include="YamlDotNet" Version="18.1.0" />
+    <!-- RFC 5322/MIME for Graph's MIME surfaces (message $value, MIME create/send); Lite = no crypto dependency. -->
+    <PackageReference Include="MimeKitLite" Version="4.18.1" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="GraphSimulator.Tests" />
+  </ItemGroup>
+
+</Project>

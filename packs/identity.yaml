@@ -1,0 +1,188 @@
+# Microsoft Entra ID: app registrations, service principals (resource APIs with their delegated scopes and app
+# roles), app role assignments (application permissions), OAuth2 permission grants (delegated consent).
+# The Entra module (login.microsoftonline.com, IMDS) issues RS256 tokens from exactly this Graph state.
+permissions:
+  applications:
+    read:
+      self: [Application.Read.All, Application.ReadWrite.All, Directory.Read.All, Directory.ReadWrite.All]
+      other: [Application.Read.All, Application.ReadWrite.All, Directory.Read.All, Directory.ReadWrite.All]
+      app: [Application.Read.All, Application.ReadWrite.All, Application.ReadWrite.OwnedBy, Directory.Read.All, Directory.ReadWrite.All]
+    write:
+      self: [Application.ReadWrite.All, Directory.ReadWrite.All]
+      other: [Application.ReadWrite.All, Directory.ReadWrite.All]
+      app: [Application.ReadWrite.All, Application.ReadWrite.OwnedBy, Directory.ReadWrite.All]
+  grants:
+    read:
+      self: [Directory.Read.All, DelegatedPermissionGrant.ReadWrite.All, AppRoleAssignment.ReadWrite.All, Application.Read.All]
+      other: [Directory.Read.All, DelegatedPermissionGrant.ReadWrite.All, AppRoleAssignment.ReadWrite.All, Application.Read.All]
+      app: [Directory.Read.All, DelegatedPermissionGrant.ReadWrite.All, AppRoleAssignment.ReadWrite.All, Application.Read.All]
+    write:
+      self: [DelegatedPermissionGrant.ReadWrite.All, AppRoleAssignment.ReadWrite.All, Directory.ReadWrite.All]
+      other: [DelegatedPermissionGrant.ReadWrite.All, AppRoleAssignment.ReadWrite.All, Directory.ReadWrite.All]
+      app: [DelegatedPermissionGrant.ReadWrite.All, AppRoleAssignment.ReadWrite.All, Directory.ReadWrite.All]
+
+identity:
+  autoConsent: true            # missing delegated consent is granted on the fly (else AADSTS65001)
+  validatePasswords: true      # ROPC checks the hidden user _password
+  tokenLifetimeSeconds: 3600
+  deviceCodePendingPolls: 1    # device code flow: first poll returns authorization_pending
+  signInUser: 6e7b768e-07e2-4810-8459-485f84f8f204   # device code (and /authorize with prompt=none) sign in as this user
+  accountPicker: true          # /authorize without login_hint shows a persona picker (with login_hint: signs in directly)
+  graphService: graph
+
+types:
+  application:
+    base: directoryObject
+    odataType: '#microsoft.graph.application'
+    properties:
+      appId: string readOnly
+      displayName: { type: string, required: true }
+      signInAudience: string
+      identifierUris: array
+      isFallbackPublicClient: boolean
+      requiredResourceAccess: array
+      passwordCredentials: array readOnly
+      api: object
+      appRoles: array
+      web: object
+      spa: object
+      publicClient: object
+      createdDateTime: datetime readOnly
+    defaults:
+      appId: ${coalesce(input.appId, newid('guid'))}
+      signInAudience: AzureADMyOrg
+      identifierUris: []
+      requiredResourceAccess: []
+      passwordCredentials: []
+      appRoles: []
+      api: { oauth2PermissionScopes: [], requestedAccessTokenVersion: 2 }
+      web: { redirectUris: [] }
+      spa: { redirectUris: [] }
+      publicClient: { redirectUris: [] }
+      createdDateTime: ${now()}
+    hooks:
+      # Registering an app also creates its service principal in the home tenant (portal behaviour).
+      afterCreate: "create(in='/servicePrincipals', value=object('appId', item.appId, 'displayName', item.displayName, 'servicePrincipalNames', append(coalesce(item.identifierUris, array()), item.appId), 'appRoles', item.appRoles, 'oauth2PermissionScopes', coalesce(item.api.oauth2PermissionScopes, array()), '_secrets', coalesce(item._secrets, array())), when=count(where('/servicePrincipals', 'appId', item.appId)) eq 0)"
+
+  servicePrincipal:
+    base: directoryObject
+    odataType: '#microsoft.graph.servicePrincipal'
+    properties:
+      appId: { type: string, required: true }
+      displayName: string
+      servicePrincipalNames: array
+      servicePrincipalType: string
+      appRoles: array
+      oauth2PermissionScopes: array
+      accountEnabled: boolean
+      appOwnerOrganizationId: string
+      tags: array
+    defaults:
+      servicePrincipalType: Application
+      accountEnabled: true
+      appRoles: []
+      oauth2PermissionScopes: []
+      servicePrincipalNames: []
+      tags: []
+      appOwnerOrganizationId: ${tenant.id}
+
+  appRoleAssignment:
+    odataType: '#microsoft.graph.appRoleAssignment'
+    open: true
+    properties:
+      id: string readOnly
+      appRoleId: { type: string, required: true }
+      principalId: { type: string, required: true }
+      resourceId: { type: string, required: true }
+      principalDisplayName: string readOnly
+      principalType: string readOnly
+      resourceDisplayName: string readOnly
+      createdDateTime: datetime readOnly
+    defaults:
+      createdDateTime: ${now()}
+      principalType: ServicePrincipal
+    hooks:
+      beforeCreate:
+        - "let(resource=get(concat('/servicePrincipals/', input.resourceId)))"
+        - validate: "resource ne null"
+          status: 400
+          code: Request_BadRequest
+          message: "Resource service principal not found."
+        - validate: "count(filter(resource.appRoles, 'x.id eq input.appRoleId')) gt 0"
+          status: 400
+          code: Request_BadRequest
+          message: "Permission being assigned was not found on application"
+        - "set(resourceDisplayName=resource.displayName, principalDisplayName=coalesce(get(concat('/servicePrincipals/', input.principalId)).displayName, get(concat('/users/', input.principalId)).displayName))"
+
+  oAuth2PermissionGrant:
+    odataType: '#microsoft.graph.oAuth2PermissionGrant'
+    open: true
+    properties:
+      id: string readOnly
+      clientId: { type: string, required: true }
+      consentType: { type: string, enum: [AllPrincipals, Principal], required: true }
+      principalId: string
+      resourceId: { type: string, required: true }
+      scope: string
+
+  passwordCredential:
+    odataType: '#microsoft.graph.passwordCredential'
+    open: true
+
+services:
+  # Token service: OpenID discovery, JWKS, /authorize, device code, token grants; Azure IMDS managed identity.
+  entra:
+    protocol: entra
+    hosts: [login.microsoftonline.com, login.microsoft.com, login.windows.net, sts.windows.net, login.microsoftonline.us, login.chinacloudapi.cn, 169.254.169.254]
+
+  graph:
+    resources:
+      applications:
+        collection: application
+        permissions: applications
+        keys: [id, appId]
+        children:
+          addPassword:
+            action:
+              access: write
+              status: 200
+              steps:
+                - "let(secret=concat(substring(newid('base64url'), 0, 3), '8Q~', newid('base64url')), keyId=newid('guid'))"
+                - "let(credential=object('keyId', keyId, 'displayName', coalesce(body.passwordCredential.displayName, 'secret'), 'hint', substring(secret, 0, 3), 'startDateTime', now(), 'endDateTime', coalesce(body.passwordCredential.endDateTime, adddays(now(), 730))))"
+                # _secretKeys remembers which secret belongs to which keyId, so removePassword can revoke it.
+                - "update(entity=item, set=object('passwordCredentials', append(coalesce(item.passwordCredentials, array()), credential), '_secrets', append(coalesce(item._secrets, array()), secret), '_secretKeys', append(coalesce(item._secretKeys, array()), object('keyId', keyId, 'secret', secret))))"
+                - "let(sp=first(where('/servicePrincipals', 'appId', item.appId)))"
+                - "update(entity=sp, set=object('_secrets', append(coalesce(sp._secrets, array()), secret)), when=sp ne null)"
+                - "return(merge(credential, object('secretText', secret)))"
+          removePassword:
+            action:
+              access: write
+              status: 204
+              # Revokes the secret itself (app and service principal), not only its listed credential.
+              steps:
+                - "validate(count(filter(coalesce(item.passwordCredentials, array()), 'x.keyId eq body.keyId')) gt 0, status=404, code='Request_ResourceNotFound', message=concat('No password credential with keyId ', coalesce(body.keyId, ''), ' exists on this application.'))"
+                - "let(gone=select(filter(coalesce(item._secretKeys, array()), 'x.keyId eq body.keyId'), 'secret'))"
+                - "update(entity=item, set=object('passwordCredentials', filter(item.passwordCredentials, 'x.keyId ne body.keyId'), '_secretKeys', filter(coalesce(item._secretKeys, array()), 'x.keyId ne body.keyId'), '_secrets', filter(coalesce(item._secrets, array()), 'not(contains(gone, x))')))"
+                - "let(sp=first(where('/servicePrincipals', 'appId', item.appId)))"
+                - "update(entity=sp, set=object('_secrets', filter(coalesce(sp._secrets, array()), 'not(contains(gone, x))')), when=sp ne null)"
+      servicePrincipals:
+        collection: servicePrincipal
+        permissions: applications
+        keys: [id, appId]
+        children:
+          appRoleAssignments:
+            collection: appRoleAssignment
+            permissions: grants
+            hooks:
+              beforeCreate: "set(principalId=coalesce(item.principalId, parent.id))"
+          appRoleAssignedTo:
+            permissions: grants
+            function:
+              steps: "return(flatten(mapitems(query('/servicePrincipals'), 'filter(query(concat(''/servicePrincipals/'', s.id, ''/appRoleAssignments'')), ''x.resourceId eq item.id'')', 's')))"
+          oauth2PermissionGrants:
+            permissions: grants
+            function:
+              steps: "return(filter(query('/oauth2PermissionGrants'), 'x.clientId eq item.id'))"
+      oauth2PermissionGrants:
+        collection: oAuth2PermissionGrant
+        permissions: grants
