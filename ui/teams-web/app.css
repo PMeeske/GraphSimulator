@@ -1,18 +1,19 @@
-/* Teams-like light theme. No external fonts or assets. */
+/* Light theme of the team chat test client. Its own colours and marks on purpose: it must not look like a
+   Microsoft product. No external fonts or assets. */
 :root {
-  --brand: #5b5fc7;
-  --brand-dark: #4f52b2;
-  --brand-light: #e8ebfa;
+  --brand: #2f6f8f;
+  --brand-dark: #255a75;
+  --brand-light: #e3eff5;
   --bg: #f5f5f5;
   --panel: #fafafa;
   --rail: #ebebeb;
   --text: #242424;
   --muted: #616161;
   --border: #e0e0e0;
-  --mine: #e8ebfa;
-  --mention: #5b5fc7;
+  --mine: #e3eff5;
+  --mention: #2f6f8f;
   --danger: #c4314b;
-  font-family: "Segoe UI", system-ui, -apple-system, "Helvetica Neue", Arial, sans-serif;
+  font-family: system-ui, -apple-system, "Segoe UI", "Helvetica Neue", Arial, sans-serif;
   font-size: 14px;
   color: var(--text);
   background: var(--bg);
@@ -63,12 +64,13 @@ input, textarea { font: inherit; color: inherit; }
 .icon { width: 20px; height: 20px; fill: currentColor; }
 
 /* ---------------------------------------------------------------- sign-in */
-.signin { min-height: 100%; display: grid; place-items: center; padding: 24px; background: linear-gradient(160deg, #eef0fb, #f5f5f5 60%); }
+.signin { min-height: 100%; display: grid; place-items: center; padding: 24px; background: linear-gradient(160deg, #e9f2f6, #f5f5f5 60%); }
 .signin-card { width: min(460px, 100%); background: #fff; border-radius: 8px; box-shadow: 0 8px 32px rgb(0 0 0 / 12%); padding: 28px; }
 .signin-brand { display: flex; align-items: center; gap: 12px; }
 .signin-brand h1 { font-size: 20px; margin: 0; font-weight: 600; }
 .signin-error { background: #fdf3f4; color: var(--danger); border: 1px solid #f1bbbc; border-radius: 4px; padding: 8px 10px; margin: 12px 0; }
 .signin-footer { font-size: 12px; margin-top: 16px; }
+.signin-legal { font-size: 11px; margin: 8px 0 0; }
 .persona-list { list-style: none; margin: 16px 0 8px; padding: 0; display: grid; gap: 4px; }
 .persona { width: 100%; display: flex; align-items: center; gap: 12px; padding: 10px; border: 1px solid transparent; border-radius: 6px; background: none; text-align: left; }
 .persona:hover, .persona:focus-visible { background: var(--brand-light); border-color: #c5cbfa; outline: none; }

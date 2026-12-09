@@ -27,7 +27,7 @@ export async function renderSignIn(root, { auth, error }) {
   };
   root.replaceChildren(h('div', { class: 'signin' },
     h('div', { class: 'signin-card' },
-      h('div', { class: 'signin-brand' }, h('span', { class: 'brand-mark', 'aria-hidden': 'true' }, 'T'), h('h1', {}, `Sign in to ${config.appName}`)),
+      h('div', { class: 'signin-brand' }, h('span', { class: 'brand-mark', 'aria-hidden': 'true' }, '#'), h('h1', {}, `Sign in to ${config.appName}`)),
       h('p', { class: 'muted' }, 'Simulated Microsoft 365 tenant (Contoso). Choose who you want to be — each browser tab can be a different person.'),
       errorBox,
       list,
@@ -35,7 +35,8 @@ export async function renderSignIn(root, { auth, error }) {
         class: 'link-button', type: 'button', dataset: { testid: 'signin-other' },
         onclick: (e) => { busy(e.currentTarget); auth.signIn(null); },
       }, 'Use another account (simulator sign-in page)'),
-      footer)));
+      footer,
+      h('p', { class: 'signin-legal muted', dataset: { testid: 'legal' } }, 'A test client of GraphSimulator for a simulated tenant. Not a Microsoft product; not affiliated with or endorsed by Microsoft.'))));
 
   const users = loadPersonas();
   const info = await gatewayInfo();

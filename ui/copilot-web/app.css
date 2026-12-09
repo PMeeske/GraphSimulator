@@ -1,4 +1,4 @@
-/* Agent chat: light theme, no external fonts or assets. The type stack follows the Teams client next door (ui/teams-web). */
+/* Agent chat: light theme, no external fonts or assets. Its own colours and marks on purpose: it must not look like a Microsoft product. */
 :root {
   --accent: #0e6f62;
   --accent-dark: #0a574d;
@@ -12,7 +12,7 @@
   --danger: #b3261e;
   --danger-soft: #fbeceb;
   --good: #1b7f4b;
-  font-family: "Segoe UI", system-ui, -apple-system, "Helvetica Neue", Arial, sans-serif;
+  font-family: system-ui, -apple-system, "Segoe UI", "Helvetica Neue", Arial, sans-serif;
   font-size: 14px;
   line-height: 1.45;
   color: var(--ink);
@@ -59,6 +59,7 @@ h1, h2, h3, p { margin: 0; }
 .signin-brand h1 { font-size: 20px; font-weight: 600; }
 .signin-error { background: var(--danger-soft); color: var(--danger); border: 1px solid #efc4c0; border-radius: 6px; padding: 8px 10px; margin: 12px 0; }
 .signin-footer { font-size: 12px; margin-top: 16px; }
+.signin-legal { font-size: 11px; margin-top: 8px; }
 .persona-list { list-style: none; margin: 16px 0 8px; padding: 0; display: grid; gap: 4px; }
 .persona { width: 100%; display: flex; align-items: center; gap: 12px; padding: 10px; border: 1px solid transparent; border-radius: 8px; background: none; text-align: left; }
 .persona:hover, .persona:focus-visible { background: var(--accent-soft); border-color: #b9dcd5; outline: none; }

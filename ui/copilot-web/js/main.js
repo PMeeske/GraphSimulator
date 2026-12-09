@@ -60,7 +60,8 @@ async function renderSignIn(error) {
           h('span', { class: 'persona-sub' }, [user.jobTitle, user.userPrincipalName].filter(Boolean).join(' · '))))))),
       h('button', { class: 'link-button', type: 'button', dataset: { testid: 'signin-other' }, onclick: (e) => { busy(e.currentTarget); auth.signIn(null); } },
         'Use another account (simulator sign-in page)'),
-      footer)));
+      footer,
+      h('p', { class: 'signin-legal muted', dataset: { testid: 'legal' } }, 'A test client of GraphSimulator for a simulated tenant. Not a Microsoft product; not affiliated with or endorsed by Microsoft.'))));
   const info = await gatewayInfo();
   footer.textContent = `Seeded personas. Sign-in: authorization code + PKCE, client ${config.clientId}.${info?.upstream ? ` Gateway → ${info.upstream}.` : ''}`;
 }

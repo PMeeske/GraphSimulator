@@ -135,7 +135,7 @@ class App {
     e.toasts = h('div', { class: 'toasts', 'aria-live': 'polite' });
     this.root.replaceChildren(h('div', { class: 'app' },
       h('header', { class: 'topbar' },
-        h('div', { class: 'brand' }, h('span', { class: 'brand-mark', 'aria-hidden': 'true' }, 'T'), h('span', {}, config.appName), h('span', { class: 'brand-sub' }, 'GraphSimulator')),
+        h('div', { class: 'brand' }, h('span', { class: 'brand-mark', 'aria-hidden': 'true' }, '#'), h('span', {}, config.appName), h('span', { class: 'brand-sub' }, 'GraphSimulator')),
         h('div', { class: 'spacer' }),
         h('div', { class: 'me' }, h('span', { class: 'me-name', dataset: { testid: 'me-name' } }, this.me.displayName), e.meButton, e.menu)),
       h('nav', { class: 'rail', 'aria-label': 'App bar' }, e.railChat, e.railTeams),

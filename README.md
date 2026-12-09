@@ -4,6 +4,9 @@ A stateful, offline simulator for **Microsoft Graph / Microsoft 365**, **Entra I
 **Work IQ** (MCP, A2A, REST) and **Azure** (ARM plus data planes such as Key Vault), shipped as a
 [Dev Proxy](https://learn.microsoft.com/microsoft-cloud/dev/dev-proxy/overview) plugin.
 
+An independent test tool. It is not a Microsoft product and is not affiliated with, endorsed by or sponsored by
+Microsoft (see "Legal" at the end).
+
 Point an agent, an SDK or curl at the real Microsoft endpoints through Dev Proxy. Tokens, permissions, mail,
 OneDrive, Teams, Copilot retrieval, ARM deployments and Key Vault secrets then behave like the real services: they
 return proper OData payloads and status codes (200/201/202/204/400/401/403/404), and **state persists across calls**.
@@ -37,7 +40,7 @@ Dev Proxy 4.1 ──► RewritePlugin ───────── api.openai.com
 | `tests/GraphSimulator.Tests` | xUnit v3 tests: Kleisli/Result laws, the DSL, model validation, OData end to end, and the async pipeline. |
 | `.tools/devproxy_e2e.py` | End-to-end run through a real Dev Proxy (curl scenario + agent). |
 | `ui/pack-studio`, `.tools/pack_studio.py` | Pack Studio: a local browser UI for the packs (see "Pack Studio"). |
-| `ui/teams-web`, `.tools/teams_web.py` | A Teams-like web client against the simulated Graph, served by a loopback gateway. |
+| `ui/teams-web`, `.tools/teams_web.py` | A team chat test client (a stand-in for a Microsoft Teams client, with its own look) against the simulated Graph, served by a loopback gateway. |
 | `ui/copilot-web`, `.tools/copilot_web.py` | Agent chat: talk to published Copilot Studio agents (see "Copilot Studio agents and the agent chat"). |
 | `tests/e2e`, `tests/winsandbox` | Feature packs over HTTP and the Windows sandbox smoke (see "Testing"). |
 
@@ -381,3 +384,21 @@ system trust store is untouched), then:
   delivered) and an approved send (delivered exactly once)
 
 Running against a real Ollama model is a manual step (see "Agent sample").
+
+## Legal
+
+- **Not affiliated.** GraphSimulator is an independent project. It is not made, endorsed, sponsored or approved by
+  Microsoft. Product names are used only to say which interfaces the simulator stands in for.
+- **Trademarks.** Azure, Copilot, Dataverse, Entra, Microsoft, Microsoft 365, Microsoft Graph, Microsoft Teams,
+  OneDrive, Power Platform, SharePoint and Windows are trademarks of the Microsoft group of companies. The two web
+  clients under `ui/` are test clients with their own look; they use no Microsoft logo, icon or design.
+- **No Microsoft service is replaced.** The simulator answers with made-up data of a made-up tenant, for developing
+  and testing your own software on your own machine. It gives no access to a Microsoft service and is no substitute
+  for the licences those services need. Use of the real services is governed by their own terms, among them the
+  [Microsoft APIs Terms of Use](https://learn.microsoft.com/legal/microsoft-apis/terms-of-use).
+- **Windows sandboxes.** `.tools/winsandbox` downloads the Windows 11 Enterprise Evaluation image from Microsoft and
+  ships none of it. Whether your use of that image is covered is decided by the licence terms shown with it, not by
+  this repository; read them, and use a Windows licence that covers test use if they do not fit.
+- **Third-party material.** See [`THIRD-PARTY-NOTICES.md`](THIRD-PARTY-NOTICES.md).
+- **Licence of this repository.** MIT, see [`LICENSE`](LICENSE). It covers the code and packs of this repository, not
+  the third-party material above and no trademark of anyone.

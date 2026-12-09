@@ -1,4 +1,4 @@
-// Static configuration of the Teams web client. Everything here is public: tenant id, the seeded public sample
+// Static configuration of the team chat test client (a stand-in for a Microsoft Teams client). Everything here is public: tenant id, the seeded public sample
 // client (no secret; auth code + PKCE) and the delegated scopes accepted by packs/graph/teams.yaml.
 const graphScopes = [
   'User.Read', // GET /me
@@ -17,7 +17,7 @@ const graphScopes = [
 ];
 
 export const config = Object.freeze({
-  appName: 'Teams',
+  appName: 'Team chat',
   tenantId: 'b4c1e8a2-6f3d-4e5a-9c7b-2d8f1a0e3c5b',
   clientId: '3c6b9a0e-5d4f-4e2a-8b1c-7f9e0d2a4b6c',
   graphHost: 'graph.microsoft.com',
